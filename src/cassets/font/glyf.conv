@@ -1,0 +1,462 @@
+{.profile: system.}
+
+# Таблица glyf: контуры глифов TrueType.
+# Таблица glyf библиотеки Cassets на Convulsions.
+#
+# Простые глифы: флаги точек со сжатием и дельты координат (сначала все X,
+# затем все Y). Составные глифы: компоненты со смещением и матрицей 2x2,
+# глубина вложенности ограничена, циклы отсекаются списком посещённых.
+#
+# Адаптация:
+#  - GlyfTable — ptr-объект (newGlyfTable создаёт через a.create),
+#    освобождение — closeGlyf(glyf) (кэш + loca + сам объект).
+#  - GlyphOutline, возвращаемый outline(), — владение вызывающего;
+#    освобождать destroyOutline(outline).
+#  - Битовые проверки флагов — арифметикой (bitSet).
+#  - Кэш хранит собственные глубокие копии; outline возвращает копию,
+#    поэтому возвращённый контур независим от кэша.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import core/table
+import core/option
+import cassets/base/binary as binary
+import cassets/base/errors as errors
+import cassets/font/sfnt as sfnt
+import cassets/font/metrics as metrics
+
+type
+  GlyphPoint* = object
+    ## Одна точка контура в единицах шрифта, ось Y смотрит вверх.
+    x*, y*: float32
+    onCurve*: bool
+      ## Точка лежит на кривой (true) или управляет кривой (false).
+
+  GlyphContour* = object
+    ## Замкнутый контур глифа.
+    points*: Seq[GlyphPoint]
+
+  GlyphOutline* = object
+    ## Контуры одного глифа в единицах шрифта.
+    contours*: Seq[GlyphContour]
+    xMin*, yMin*, xMax*, yMax*: int
+    empty*: bool
+      ## Глиф без контуров (пробел).
+
+  CompositePart* = object
+    ## Один компонент составного глифа.
+    glyphId*: int
+    dx*, dy*: float32
+    a*, b*, c*, d*: float32
+      ## Матрица 2x2: x' = a*x + c*y + dx; y' = b*x + d*y + dy.
+
+  LocaTable* = object
+    ## Смещения глифов в glyf.
+    offsets*: Seq[int]
+    longFormat*: bool
+
+  GlyfTable* = object
+    ## Таблица glyf вместе с loca: глиф читается по своему номеру.
+    sfnt*: ptr sfnt.Sfnt
+    loca*: LocaTable
+    glyfStart*, glyfLen*: int
+    cache*: Table[int, GlyphOutline]
+    cacheLimit*: int
+    alloc*: Allocator
+
+const
+  OnCurve = 1
+  XShort = 2
+  YShort = 4
+  Repeat = 8
+  XSame = 16
+  YSame = 32
+  OverlapSimple = 64
+
+  ArgWords = 1
+  ArgsAreXY = 2
+  HaveScale = 8
+  MoreComponents = 32
+  HaveXYScale = 64
+  HaveTwoByTwo = 128
+  HaveInstructions = 256
+
+  MaxCompositeDepth* = 8
+    ## Предел вложенности составного глифа.
+
+proc bitSet(v: int, mask: int): bool =
+  return (v / mask) % 2 != 0
+
+proc glyfIsNull(g: ptr GlyfTable): bool =
+  let p = cast[ptr char](g)
+  return ptrAddr(p) == 0
+
+# ---------------------------------------------------------------------------
+# Таблица loca
+# ---------------------------------------------------------------------------
+
+proc loadLoca*(a: Allocator, s: ptr sfnt.Sfnt): !LocaTable {.propagate.} =
+  ## Читает loca: смещения глифов в glyf.
+  let r = s.reader
+  let count = metrics.glyphCount(s)
+  let head = sfnt.tableStart(s, "head")
+  let longFormat = sfnt.readI16(r, head + 50, "формат loca") != 0
+  let loca = sfnt.tableStart(s, "loca")
+  let locaLen = sfnt.tableLen(s, "loca")
+  var needed = (count + 1) * 2
+  if longFormat:
+    needed = (count + 1) * 4
+  if locaLen < needed:
+    return fail[LocaTable](error.Invalid, "loca короче, чем требует число глифов")
+  var offsets = newSeq[int](a, count + 1)
+  errdefer: offsets.destroy()
+  var i = 0
+  while i <= count:
+    if longFormat:
+      offsets.set(i, sfnt.readU32(r, loca + i * 4, "смещение loca"))
+    else:
+      offsets.set(i, sfnt.readU16(r, loca + i * 2, "смещение loca") * 2)
+    i = i + 1
+  return LocaTable(offsets: offsets, longFormat: longFormat)
+
+proc destroyLoca*(loca: var LocaTable): void =
+  loca.offsets.destroy()
+
+# ---------------------------------------------------------------------------
+# Простые глифы
+# ---------------------------------------------------------------------------
+
+proc readPoints(a: Allocator, s: ptr sfnt.Sfnt, startPos: var int, count: int): !Seq[GlyphPoint] {.propagate.} =
+  ## Читает точки простого глифа: сначала флаги со сжатием, затем дельты
+  ## (сначала все X, затем все Y).
+  let r = s.reader
+  var flags = newSeq[uint8](a, count)
+  defer: flags.destroy()
+  var i = 0
+  while i < count:
+    let flag = binary.u8At(r, startPos, "флаг точки")
+    startPos = startPos + 1
+    flags.set(i, flag)
+    i = i + 1
+    if bitSet(int(flag), Repeat):
+      let repeats = sfnt.readU8(r, startPos, "повтор флагов")
+      startPos = startPos + 1
+      var rep = 0
+      while rep < repeats and i < count:
+        flags.set(i, flag)
+        i = i + 1
+        rep = rep + 1
+
+  var points = newSeq[GlyphPoint](a, count)
+  errdefer: points.destroy()
+  var x = 0
+  var k = 0
+  while k < count:
+    let flag = flags.get(k)
+    if bitSet(int(flag), XShort):
+      let dx = sfnt.readU8(r, startPos, "дельта X")
+      startPos = startPos + 1
+      if bitSet(int(flag), XSame):
+        x = x + dx
+      else:
+        x = x - dx
+    elif not bitSet(int(flag), XSame):
+      x = x + sfnt.readI16(r, startPos, "дельта X")
+      startPos = startPos + 2
+    var pt = points.get(k)
+    pt.x = float32(x)
+    pt.onCurve = bitSet(int(flag), OnCurve)
+    points.set(k, pt)
+    k = k + 1
+  var y = 0
+  k = 0
+  while k < count:
+    let flag = flags.get(k)
+    if bitSet(int(flag), YShort):
+      let dy = sfnt.readU8(r, startPos, "дельта Y")
+      startPos = startPos + 1
+      if bitSet(int(flag), YSame):
+        y = y + dy
+      else:
+        y = y - dy
+    elif not bitSet(int(flag), YSame):
+      y = y + sfnt.readI16(r, startPos, "дельта Y")
+      startPos = startPos + 2
+    var pt = points.get(k)
+    pt.y = float32(y)
+    points.set(k, pt)
+    k = k + 1
+  return points
+
+proc splitContours(a: Allocator, points: Seq[GlyphPoint], endPts: Seq[int]): !Seq[GlyphContour] {.propagate.} =
+  ## Делит общий массив точек на контуры по их последним индексам.
+  var res = newSeq[GlyphContour](a, 0)
+  errdefer: res.destroy()
+  var first = 0
+  var e = 0
+  while e < endPts.len:
+    let last = endPts.get(e)
+    if last < first or last >= points.len:
+      return fail[Seq[GlyphContour]](error.Invalid, "glyf повреждён: контур выходит за пределы точек")
+    var pts = newSeq[GlyphPoint](a, 0)
+    var i = first
+    while i <= last:
+      let p = points.get(i)
+      pts.add(p)
+      i = i + 1
+    if pts.len > 0:
+      res.add(GlyphContour(points: pts))
+    else:
+      pts.destroy()
+    first = last + 1
+    e = e + 1
+  return res
+
+# ---------------------------------------------------------------------------
+# Составные глифы
+# ---------------------------------------------------------------------------
+
+proc f2dot14*(raw: int): float32 =
+  ## Число 2.14 из шрифта.
+  return float32(raw) / float32(16384)
+
+proc readComposite(a: Allocator, s: ptr sfnt.Sfnt, glyphStart: int, glyphEnd: int): !Seq[CompositePart] {.propagate.} =
+  ## Читает компоненты составного глифа.
+  ##
+  ## Аргументы-точки (без ArgsAreXY) не поддерживаются осознанно: смещение
+  ## считается нулевым, глиф всё равно рисуется.
+  let r = s.reader
+  var pos = glyphStart + 10
+  var guard = 0
+  var res = newSeq[CompositePart](a, 0)
+  errdefer: res.destroy()
+  var go = true
+  while go:
+    if pos + 4 > glyphEnd:
+      return fail[Seq[CompositePart]](error.Invalid, "glyf повреждён: обрыв в составном глифе")
+    let flags = sfnt.readU16(r, pos, "флаги компонента")
+    let glyphId = sfnt.readU16(r, pos + 2, "индекс компонента")
+    pos = pos + 4
+    var dx: float32 = 0.0
+    var dy: float32 = 0.0
+    let words = bitSet(flags, ArgWords)
+    let xy = bitSet(flags, ArgsAreXY)
+    if words:
+      if xy:
+        let vx = sfnt.readI16(r, pos, "смещение X компонента")
+        dx = float32(vx)
+        let vy = sfnt.readI16(r, pos + 2, "смещение Y компонента")
+        dy = float32(vy)
+      pos = pos + 4
+    else:
+      if xy:
+        let vx = sfnt.readI8(r, pos, "смещение X компонента")
+        dx = float32(vx)
+        let vy = sfnt.readI8(r, pos + 1, "смещение Y компонента")
+        dy = float32(vy)
+      pos = pos + 2
+    var a: float32 = 1.0
+    var b: float32 = 0.0
+    var c: float32 = 0.0
+    var d: float32 = 1.0
+    if bitSet(flags, HaveScale):
+      let rawS = sfnt.readI16(r, pos, "масштаб компонента")
+      let sc = f2dot14(rawS)
+      a = sc
+      d = sc
+      pos = pos + 2
+    elif bitSet(flags, HaveXYScale):
+      let rawA = sfnt.readI16(r, pos, "масштаб X компонента")
+      let rawD = sfnt.readI16(r, pos + 2, "масштаб Y компонента")
+      a = f2dot14(rawA)
+      d = f2dot14(rawD)
+      pos = pos + 4
+    elif bitSet(flags, HaveTwoByTwo):
+      let r1 = sfnt.readI16(r, pos, "a компонента")
+      let r2 = sfnt.readI16(r, pos + 2, "b компонента")
+      let r3 = sfnt.readI16(r, pos + 4, "c компонента")
+      let r4 = sfnt.readI16(r, pos + 6, "d компонента")
+      a = f2dot14(r1)
+      b = f2dot14(r2)
+      c = f2dot14(r3)
+      d = f2dot14(r4)
+      pos = pos + 8
+    res.add(CompositePart(glyphId: glyphId, dx: dx, dy: dy, a: a, b: b, c: c, d: d))
+    if not bitSet(flags, MoreComponents):
+      go = false
+    guard = guard + 1
+    if guard > 64:
+      return fail[Seq[CompositePart]](error.Invalid, "glyf повреждён: слишком много компонентов в составном глифе")
+  return res
+
+# ---------------------------------------------------------------------------
+# Публичное чтение глифа
+# ---------------------------------------------------------------------------
+
+proc copyOutline(a: Allocator, src: GlyphOutline): !GlyphOutline {.propagate.} =
+  ## Глубокая копия контура: независимые Seq для кэша/вызывающего.
+  var out = GlyphOutline(xMin: src.xMin, yMin: src.yMin, xMax: src.xMax, yMax: src.yMax, empty: src.empty)
+  out.contours = newSeq[GlyphContour](a, 0)
+  errdefer: out.destroy()
+  var ci = 0
+  while ci < src.contours.len:
+    let sc = src.contours.get(ci)
+    var pts = newSeq[GlyphPoint](a, sc.points.len)
+    var pi = 0
+    while pi < sc.points.len:
+      let p = sc.points.get(pi)
+      pts.set(pi, p)
+      pi = pi + 1
+    out.contours.add(GlyphContour(points: pts))
+    ci = ci + 1
+  return out
+
+proc destroyOutline*(outline: var GlyphOutline): void =
+  ## Освобождает контуры GlyphOutline, полученного из outline().
+  outline.destroy()
+
+proc parseSimple(glyf: ptr GlyfTable, a: Allocator, glyphId: int, start: int, finish: int): !GlyphOutline {.propagate.} =
+  ## Разбирает простой глиф.
+  let r = glyf.sfnt.reader
+  let numContours = sfnt.readI16(r, start, "число контуров")
+  var out = GlyphOutline()
+  out.xMin = sfnt.readI16(r, start + 2, "xMin глифа")
+  out.yMin = sfnt.readI16(r, start + 4, "yMin глифа")
+  out.xMax = sfnt.readI16(r, start + 6, "xMax глифа")
+  out.yMax = sfnt.readI16(r, start + 8, "yMax глифа")
+  if numContours <= 0:
+    out.empty = true
+    return out
+  var endPts = newSeq[int](a, numContours)
+  defer: endPts.destroy()
+  var pos = start + 10
+  var i = 0
+  while i < numContours:
+    endPts.set(i, sfnt.readU16(r, pos, "конец контура"))
+    pos = pos + 2
+    i = i + 1
+  let instructionLength = sfnt.readU16(r, pos, "длина инструкций")
+  pos = pos + 2 + instructionLength
+  if pos > finish:
+    return fail[GlyphOutline](error.Invalid, "glyf повреждён: инструкции за пределами глифа")
+  let count = endPts.get(numContours - 1) + 1
+  if count <= 0 or count > 65535:
+    return fail[GlyphOutline](error.Invalid, "glyf повреждён: неправдоподобное число точек")
+  var startPos = pos
+  let points = readPoints(a, glyf.sfnt, startPos, count)
+  defer: points.destroy()
+  let contours = splitContours(a, points, endPts)
+  out.contours = contours
+  out.empty = out.contours.len == 0
+  return out
+
+proc readOutline(glyf: ptr GlyfTable, a: Allocator, glyphId: int, depth: int, visited: var Seq[int]): !GlyphOutline {.propagate.} =
+  ## Читает контуры глифа по номеру; составной глиф разрешает компоненты
+  ## рекурсивно (глубина ограничена, циклы отсекаются visited).
+  if glyphId < 0 or glyphId >= glyf.loca.offsets.len - 1:
+    return GlyphOutline(empty: true)
+  let start = glyf.glyfStart + glyf.loca.offsets.get(glyphId)
+  let finish = glyf.glyfStart + glyf.loca.offsets.get(glyphId + 1)
+  if finish <= start:
+    return GlyphOutline(empty: true)
+  if finish > glyf.glyfStart + glyf.glyfLen:
+    return fail[GlyphOutline](error.Invalid, "glyf повреждён: глиф выходит за пределы таблицы")
+  let numContours = sfnt.readI16(glyf.sfnt.reader, start, "число контуров")
+  if numContours >= 0:
+    return parseSimple(glyf, a, glyphId, start, finish)
+
+  if depth >= MaxCompositeDepth:
+    return fail[GlyphOutline](error.Invalid, "glyf повреждён: составной глиф вложен слишком глубоко")
+  let parts = readComposite(a, glyf.sfnt, start, finish)
+  defer: parts.destroy()
+  var out = GlyphOutline()
+  out.xMin = sfnt.readI16(glyf.sfnt.reader, start + 2, "xMin глифа")
+  out.yMin = sfnt.readI16(glyf.sfnt.reader, start + 4, "yMin глифа")
+  out.xMax = sfnt.readI16(glyf.sfnt.reader, start + 6, "xMax глифа")
+  out.yMax = sfnt.readI16(glyf.sfnt.reader, start + 8, "yMax глифа")
+  out.contours = newSeq[GlyphContour](a, 0)
+  errdefer: out.destroy()
+  var any = false
+  var pi = 0
+  while pi < parts.len:
+    let part = parts.get(pi)
+    pi = pi + 1
+    if part.glyphId < 0 or part.glyphId >= glyf.loca.offsets.len - 1:
+      continue
+    var seen = false
+    var vi = 0
+    while vi < visited.len:
+      if visited.get(vi) == part.glyphId:
+        seen = true
+      vi = vi + 1
+    if seen:
+      continue
+    visited.add(part.glyphId)
+    var sub = readOutline(glyf, a, part.glyphId, depth + 1, visited)
+    visited.len = visited.len - 1
+    var ci = 0
+    while ci < sub.contours.len:
+      let cont = sub.contours.get(ci)
+      var cpts = newSeq[GlyphPoint](a, 0)
+      var pk = 0
+      while pk < cont.points.len:
+        let p = cont.points.get(pk)
+        let nx = part.a * p.x + part.c * p.y + part.dx
+        let ny = part.b * p.x + part.d * p.y + part.dy
+        cpts.add(GlyphPoint(x: nx, y: ny, onCurve: p.onCurve))
+        pk = pk + 1
+      if cpts.len > 0:
+        out.contours.add(GlyphContour(points: cpts))
+      else:
+        cpts.destroy()
+      any = true
+      ci = ci + 1
+    destroyOutline(sub)
+  out.empty = not any
+  return out
+
+proc newGlyfTable*(a: Allocator, s: ptr sfnt.Sfnt): !ptr GlyfTable {.propagate.} =
+  ## Готовит чтение глифов: loca и границы таблицы glyf.
+  if not sfnt.hasTable(s, "glyf"):
+    return fail[ptr GlyfTable](error.Invalid, "в шрифте нет таблицы glyf: контуры CFF не поддерживаются")
+  let g = a.create(GlyfTable)
+  errdefer: a.free(g)
+  errdefer: g.cache.destroy()
+  g.sfnt = s
+  g.alloc = a
+  g.glyfStart = sfnt.tableStart(s, "glyf")
+  g.glyfLen = sfnt.tableLen(s, "glyf")
+  g.cacheLimit = 4096
+  g.cache = newTable[int, GlyphOutline](a)
+  g.loca = loadLoca(a, s)
+  return g
+
+proc destroyGlyfTable*(g: ptr GlyfTable): void =
+  ## Освобождает кэш, loca и сам объект (не трогая Sfnt).
+  if not glyfIsNull(g):
+    let a = g.alloc
+    g.cache.destroy()
+    g.loca.offsets.destroy()
+    a.free(g)
+
+proc outline*(a: Allocator, glyf: ptr GlyfTable, glyphId: int): !GlyphOutline {.propagate.} =
+  ## Контуры глифа; повторное чтение берётся из кэша (как независимая копия).
+  if glyf.cache.hasKey(glyphId):
+    let cached = glyf.cache.lookup(glyphId)
+    if cached.has:
+      return copyOutline(a, cached.value)
+  var visited = newSeq[int](a, 0)
+  defer: visited.destroy()
+  visited.add(glyphId)
+  let res = readOutline(glyf, a, glyphId, 0, visited)
+  if glyf.cache.len() < glyf.cacheLimit:
+    let copy = copyOutline(a, res)
+    glyf.cache.put(glyphId, copy)
+  return res
+
+proc clearCache*(glyf: ptr GlyfTable): void =
+  ## Забывает разобранные глифы.
+  if not glyfIsNull(glyf):
+    glyf.cache.clearAll()

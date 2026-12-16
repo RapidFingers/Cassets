@@ -1,0 +1,40 @@
+{.profile: system.}
+
+# Фасад публикует модули пространствами имён, чтобы избежать коллизий
+# одноимённых процедур (len, describe, u8At и т. п.) между модулями.
+
+import cassets/base/errors as errors
+import cassets/base/bits as bits
+import cassets/base/binary as binary
+import cassets/base/writer as writer
+import cassets/base/checksums as checksums
+import cassets/base/zlib as zlib
+
+import cassets/image/pixels as pixels
+import cassets/image/image as images
+import cassets/image/pnm as pnm
+import cassets/image/bmp as bmp
+import cassets/image/png as png
+import cassets/image/formats as formats
+
+import cassets/font/sfnt as sfnt
+import cassets/font/cmap as cmap
+import cassets/font/glyf as glyf
+import cassets/font/metrics as metrics
+import cassets/font/kern as kern
+
+import cassets/svg/xml as xml
+import cassets/svg/geometry as geometry
+import cassets/svg/color as color
+import cassets/svg/transform as transform
+import cassets/svg/pathdata as pathdata
+import cassets/svg/document as document
+import cassets/svg as svg
+
+import cassets/zip as zip
+
+export errors, bits, binary, writer, checksums, zlib
+export pixels, images, pnm, bmp, png, formats
+export sfnt, cmap, glyf, metrics, kern
+export xml, geometry, color, transform, pathdata, document, svg
+export zip

@@ -1,0 +1,381 @@
+{.profile: system.}
+
+# BMP: чтение и запись.
+#
+# Чтение поддерживает 1, 4, 8, 16, 24 и 32 бита, палитры, BI_RGB и
+# BI_BITFIELDS, OS/2 BITMAPCOREHEADER и top-down строки. RLE и встроенные
+# JPEG/PNG отвергаются. Запись — 24 или 32 бита, строки снизу вверх или
+# сверху вниз (topDown).
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import cassets/base/binary as binary
+import cassets/base/writer as writer
+import cassets/base/bits as bits
+import cassets/image/pixels
+import cassets/image/image
+
+const
+  FileHeaderSize = 14
+  CoreHeaderSize = 12
+  InfoHeaderSize = 40
+  V4HeaderSize = 108
+  V5HeaderSize = 124
+
+  CompressionRgb = 0
+  CompressionRle8 = 1
+  CompressionRle4 = 2
+  CompressionBitfields = 3
+  CompressionJpeg = 4
+  CompressionPng = 5
+
+  DefaultDpi = 2835
+
+type
+  BmpInfo = object
+    dataOffset: int
+    width: int
+    height: int
+    topDown: bool
+    bitsPerPixel: int
+    compression: int
+    colorsUsed: int
+    paletteOffset: int
+    paletteEntrySize: int
+    redMask: uint32
+    greenMask: uint32
+    blueMask: uint32
+    alphaMask: uint32
+    hasAlphaMask: bool
+
+  MaskInfo = object
+    shift: int
+    bitsCount: int
+
+proc bmpBitMaskFor(mask: uint32): MaskInfo =
+  ## Сдвиг и число бит в маске канала.
+  if mask == uint32(0):
+    return MaskInfo(shift: 0, bitsCount: 0)
+  var shift = 0
+  while shift < 32 and not bits.bit32(mask, shift):
+    shift = shift + 1
+  var count = 0
+  while shift + count < 32 and bits.bit32(mask, shift + count):
+    count = count + 1
+  return MaskInfo(shift: shift, bitsCount: count)
+
+proc bmpScaleChannel(value: uint32, mask: uint32): uint8 =
+  ## Вытаскивает канал по маске и растягивает его на весь байт.
+  if mask == uint32(0):
+    return uint8(0)
+  let mi = bmpBitMaskFor(mask)
+  if mi.bitsCount == 0:
+    return uint8(0)
+  var maximum = uint32(0)
+  var k = 0
+  while k < mi.bitsCount:
+    maximum = maximum * uint32(2) + uint32(1)
+    k = k + 1
+  let shifted = bits.shr32(value, mi.shift)
+  let raw = bits.band32(shifted, maximum)
+  let scaled = uint64(raw) * uint64(255) / uint64(maximum)
+  return uint8(scaled)
+
+proc bmpReadInfo(info: var BmpInfo, data: string, headerSize: int): !void {.propagate.} =
+  ## Разбирает BITMAPINFOHEADER и его продолжения.
+  let r = binary.reader(data)
+  if headerSize < CoreHeaderSize:
+    fail[void](error.Invalid, "BMP: header too short")
+  if headerSize == CoreHeaderSize:
+    # OS/2 BITMAPCOREHEADER: размеры 16-битные, палитра по три байта.
+    let wv = binary.u16leAt(r, 18, "BMP width")
+    info.width = int(wv)
+    let hv = binary.u16leAt(r, 20, "BMP height")
+    info.height = int(hv)
+    let bppv = binary.u16leAt(r, 24, "BMP bpp")
+    info.bitsPerPixel = int(bppv)
+    info.compression = CompressionRgb
+    info.paletteEntrySize = 3
+  else:
+    let wv = binary.i32leAt(r, 18, "BMP width")
+    info.width = int(wv)
+    let hv = binary.i32leAt(r, 22, "BMP height")
+    info.height = int(hv)
+    let bppv = binary.u16leAt(r, 28, "BMP bpp")
+    info.bitsPerPixel = int(bppv)
+    let comp = binary.u32leAt(r, 30, "BMP compression")
+    info.compression = int(comp)
+    let used = binary.u32leAt(r, 46, "BMP colors")
+    info.colorsUsed = int(used)
+    info.paletteEntrySize = 4
+    if info.compression == CompressionBitfields or headerSize >= V4HeaderSize:
+      if headerSize >= 52:
+        let rm = binary.u32leAt(r, 54, "BMP R mask")
+        info.redMask = rm
+        let gm = binary.u32leAt(r, 58, "BMP G mask")
+        info.greenMask = gm
+        let bm = binary.u32leAt(r, 62, "BMP B mask")
+        info.blueMask = bm
+        if headerSize >= 56:
+          let am = binary.u32leAt(r, 66, "BMP A mask")
+          info.alphaMask = am
+          info.hasAlphaMask = am != uint32(0)
+  if info.height < 0:
+    info.topDown = true
+    info.height = 0 - info.height
+  if info.width <= 0 or info.height <= 0:
+    fail[void](error.Invalid, "BMP: implausible size")
+
+proc bmpReadMasksAfterHeader(info: var BmpInfo, data: string,
+                             headerSize: int): !void {.propagate.} =
+  ## Маски 16/32-битных картинок, если они стоят после заголовка.
+  if info.compression != CompressionBitfields:
+    return
+  let baseOffset = FileHeaderSize + headerSize
+  let r = binary.reader(data)
+  binary.require(r, baseOffset, 12, "BMP masks")
+  let rm = binary.u32leAt(r, baseOffset, "BMP R mask")
+  info.redMask = rm
+  let gm = binary.u32leAt(r, baseOffset + 4, "BMP G mask")
+  info.greenMask = gm
+  let bm = binary.u32leAt(r, baseOffset + 8, "BMP B mask")
+  info.blueMask = bm
+  if baseOffset + 16 <= info.dataOffset:
+    let am = binary.u32leAt(r, baseOffset + 12, "BMP A mask")
+    if am != uint32(0):
+      info.alphaMask = am
+      info.hasAlphaMask = true
+
+proc decodeBmp*(a: Allocator, data: string): !Image {.propagate.} =
+  ## Читает BMP: 1, 4, 8, 16, 24 и 32 бита, палитры, BI_BITFIELDS.
+  if data.len < FileHeaderSize:
+    return fail[Image](error.Invalid, "BMP: file shorter than header")
+  let r = binary.reader(data)
+  let db = data.bytes()
+  let sig0 = db.at(0)
+  let sig1 = db.at(1)
+  if sig0 != 'B' or sig1 != 'M':
+    return fail[Image](error.Invalid, "BMP: bad signature")
+  let dataOffsetRaw = binary.u32leAt(r, 10, "BMP data offset")
+  let dataOffset = int(dataOffsetRaw)
+  let headerSizeRaw = binary.u32leAt(r, 14, "BMP header size")
+  let headerSize = int(headerSizeRaw)
+  if headerSize <= 0 or FileHeaderSize + headerSize > data.len:
+    return fail[Image](error.Invalid, "BMP: header does not fit")
+
+  var info = BmpInfo(dataOffset: dataOffset, paletteEntrySize: 4)
+  bmpReadInfo(info, data, headerSize)
+  bmpReadMasksAfterHeader(info, data, headerSize)
+
+  if info.compression != CompressionRgb:
+    if info.compression == CompressionBitfields:
+      if info.bitsPerPixel != 16 and info.bitsPerPixel != 32:
+        return fail[Image](error.Invalid, "BMP: BI_BITFIELDS requires 16 or 32 bits")
+    elif info.compression == CompressionRle8 or info.compression == CompressionRle4:
+      return fail[Image](error.Invalid, "BMP: RLE compression is not supported")
+    elif info.compression == CompressionJpeg:
+      return fail[Image](error.Invalid, "BMP: embedded JPEG is not supported")
+    elif info.compression == CompressionPng:
+      return fail[Image](error.Invalid, "BMP: embedded PNG is not supported")
+    else:
+      return fail[Image](error.Invalid, "BMP: unknown compression")
+
+  var palette = Seq[Rgba8]()
+  defer: palette.destroy()
+  if info.bitsPerPixel <= 8:
+    var colors = info.colorsUsed
+    if info.compression == CompressionRgb and colors == 0:
+      colors = 1
+      var k = 0
+      while k < info.bitsPerPixel:
+        colors = colors * 2
+        k = k + 1
+    if colors < 0 or colors > 256:
+      return fail[Image](error.Invalid, "BMP: implausible palette size")
+    let paletteAt = FileHeaderSize + headerSize
+    let needed = colors * info.paletteEntrySize
+    binary.require(r, paletteAt, needed, "BMP palette")
+    let pal = newSeq[Rgba8](a, colors)
+    palette = pal
+    var i = 0
+    while i < colors:
+      let entryAt = paletteAt + i * info.paletteEntrySize
+      let bv = binary.u8At(r, entryAt, "BMP palette B")
+      let gv = binary.u8At(r, entryAt + 1, "BMP palette G")
+      let rv = binary.u8At(r, entryAt + 2, "BMP palette R")
+      let px = rgba8(rv, gv, bv, uint8(255))
+      palette.set(i, px)
+      i = i + 1
+
+  let bpp = info.bitsPerPixel
+  if bpp != 1 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32:
+    return fail[Image](error.Invalid, "BMP: unsupported bits per pixel")
+  if info.paletteEntrySize == 3:
+    if bpp == 16 and info.compression == CompressionRgb:
+      info.redMask = uint32(0x7C00)
+      info.greenMask = uint32(0x03E0)
+      info.blueMask = uint32(0x001F)
+  elif bpp == 16 and info.compression == CompressionRgb:
+    info.redMask = uint32(0x7C00)
+    info.greenMask = uint32(0x03E0)
+    info.blueMask = uint32(0x001F)
+  elif bpp == 32 and info.compression == CompressionRgb:
+    info.redMask = uint32(0x00FF0000)
+    info.greenMask = uint32(0x0000FF00)
+    info.blueMask = uint32(0x000000FF)
+    info.alphaMask = uint32(0xFF000000)
+    info.hasAlphaMask = true
+
+  let stride = ((info.width * bpp + 31) / 32) * 4
+  let expected = stride * info.height
+  if dataOffset < 0 or dataOffset + expected > data.len:
+    return fail[Image](error.Invalid, "BMP: pixel data is shorter than declared")
+
+  var img = newImage(a, info.width, info.height, transparent8())
+  errdefer: img.destroy()
+  var allAlphaZero = bpp == 32
+  var y = 0
+  while y < info.height:
+    var sourceRow = info.height - 1 - y
+    if info.topDown:
+      sourceRow = y
+    let rowAt = dataOffset + sourceRow * stride
+    var x = 0
+    while x < info.width:
+      var pixel = transparent8()
+      if bpp == 1:
+        let byte = binary.u8At(r, rowAt + x / 8, "BMP pixel")
+        let sh = 7 - (x % 8)
+        let shifted = bits.shr8(byte, sh)
+        let index = int(bits.band8(shifted, uint8(1)))
+        if index < palette.len:
+          pixel = palette.get(index)
+      elif bpp == 4:
+        let byte = binary.u8At(r, rowAt + x / 2, "BMP pixel")
+        var index = 0
+        if x % 2 == 0:
+          index = int(byte / uint8(16))
+        else:
+          index = int(byte % uint8(16))
+        if index < palette.len:
+          pixel = palette.get(index)
+      elif bpp == 8:
+        let byte = binary.u8At(r, rowAt + x, "BMP pixel")
+        let index = int(byte)
+        if index < palette.len:
+          pixel = palette.get(index)
+      elif bpp == 16:
+        let raw16 = binary.u16leAt(r, rowAt + x * 2, "BMP pixel")
+        let value = uint32(raw16)
+        let cr = bmpScaleChannel(value, info.redMask)
+        let cg = bmpScaleChannel(value, info.greenMask)
+        let cb = bmpScaleChannel(value, info.blueMask)
+        var ca = uint8(255)
+        if info.hasAlphaMask:
+          ca = bmpScaleChannel(value, info.alphaMask)
+        pixel = rgba8(cr, cg, cb, ca)
+      elif bpp == 24:
+        let off = rowAt + x * 3
+        let bv = binary.u8At(r, off, "BMP pixel")
+        let gv = binary.u8At(r, off + 1, "BMP pixel")
+        let rv = binary.u8At(r, off + 2, "BMP pixel")
+        pixel = rgba8(rv, gv, bv, uint8(255))
+      elif bpp == 32:
+        let value = binary.u32leAt(r, rowAt + x * 4, "BMP pixel")
+        let cr = bmpScaleChannel(value, info.redMask)
+        let cg = bmpScaleChannel(value, info.greenMask)
+        let cb = bmpScaleChannel(value, info.blueMask)
+        var ca = uint8(255)
+        if info.hasAlphaMask:
+          ca = bmpScaleChannel(value, info.alphaMask)
+        pixel = rgba8(cr, cg, cb, ca)
+        if pixel.a != 0:
+          allAlphaZero = false
+      putPixel(img, x, y, pixel)
+      x = x + 1
+    y = y + 1
+
+  if bpp == 32 and allAlphaZero:
+    var i = 0
+    let count = img.width * img.height
+    while i < count:
+      img.pixels.set(i * BytesPerPixel + 3, uint8(255))
+      i = i + 1
+  return img
+
+proc encodeBmp*(a: Allocator, img: Image, bpp: int, topDown: bool,
+                dpi: int): !string {.propagate.} =
+  ## Записывает BMP с 24 или 32 битами на пиксель.
+  if isEmpty(img):
+    return ""
+  if bpp != 24 and bpp != 32:
+    return fail[string](error.Invalid, "BMP: encode supports only 24 or 32 bits")
+  let stride = ((img.width * bpp + 31) / 32) * 4
+  let imageSize = stride * img.height
+  let headerSize = InfoHeaderSize
+  let offset = FileHeaderSize + headerSize
+  let total = offset + imageSize
+  var w = writer.initByteWriter(a, total)
+  defer: w.destroy()
+  writer.addString(w, "BM")
+  writer.addU32le(w, uint32(total))
+  writer.addU16le(w, uint16(0))
+  writer.addU16le(w, uint16(0))
+  writer.addU32le(w, uint32(offset))
+  writer.addU32le(w, uint32(headerSize))
+  writer.addU32le(w, uint32(img.width))
+  var heightField = uint32(img.height)
+  if topDown:
+    heightField = uint32(uint64(4294967296) - uint64(img.height))
+  writer.addU32le(w, heightField)
+  writer.addU16le(w, uint16(1))
+  writer.addU16le(w, uint16(bpp))
+  writer.addU32le(w, uint32(CompressionRgb))
+  writer.addU32le(w, uint32(imageSize))
+  writer.addU32le(w, uint32(dpi))
+  writer.addU32le(w, uint32(dpi))
+  writer.addU32le(w, uint32(0))
+  writer.addU32le(w, uint32(0))
+
+  let padding = stride - img.width * (bpp / 8)
+  var row = 0
+  while row < img.height:
+    var y = img.height - 1 - row
+    if topDown:
+      y = row
+    var x = 0
+    while x < img.width:
+      let pixAt = (y * img.width + x) * BytesPerPixel
+      let bv = img.pixels.get(pixAt + 2)
+      let gv = img.pixels.get(pixAt + 1)
+      let rv = img.pixels.get(pixAt)
+      writer.addU8(w, bv)
+      writer.addU8(w, gv)
+      writer.addU8(w, rv)
+      if bpp == 32:
+        let av = img.pixels.get(pixAt + 3)
+        writer.addU8(w, av)
+      x = x + 1
+    var pad = 0
+    while pad < padding:
+      writer.addU8(w, uint8(0))
+      pad = pad + 1
+    row = row + 1
+  return writer.writerToString(a, w)
+
+proc encodeBmp24*(a: Allocator, img: Image, topDown: bool,
+                  dpi: int): !string {.propagate.} =
+  ## Записывает 24-битный BMP.
+  let res = encodeBmp(a, img, 24, topDown, dpi)
+  return res
+
+proc bmpBits*(data: string): int =
+  ## Бит на пиксель из заголовка.
+  if data.len < 28:
+    return 0
+  let db = data.bytes()
+  let lo = int(db.at(28))
+  let hi = int(db.at(29))
+  return lo + hi * 256

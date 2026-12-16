@@ -1,0 +1,582 @@
+{.profile: system.}
+
+# PNG: чтение и запись.
+#
+# Чтение: все 5 построчных фильтров, цветовые типы 0/2/3/4/6, глубина
+# 1/2/4/8/16, палитра и tRNS, проверка CRC каждого чанка. Чересстрочная
+# запись (Adam7) отвергается с ошибкой. Запись: RGBA8 (тип 6), глубина 8,
+# адаптивный фильтр по строке, сжатие — zlib.stored-блоки через zlibCompress
+# (поток валиден по RFC 1950/1951, но без сжатия).
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import cassets/base/checksums as checksums
+import cassets/base/writer as writer
+import cassets/base/zlib as zlib
+import cassets/base/bits as bits
+import cassets/image/textconv as textconv
+import cassets/image/pixels
+import cassets/image/image
+
+const
+  SignaturePng: array[8, uint8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+  ColorGray = 0
+  ColorRgb = 2
+  ColorPalette = 3
+  ColorGrayAlpha = 4
+  ColorRgba = 6
+
+  FilterNone = 0
+  FilterSub = 1
+  FilterUp = 2
+  FilterAverage = 3
+  FilterPaeth = 4
+
+type
+  PngHeader = object
+    width: int
+    height: int
+    depth: int
+    colorType: int
+    interlace: int
+    channels: int
+    bytesPerPixel: int
+
+proc pngChannelsOf(colorType: int): int =
+  if colorType == ColorGray:
+    return 1
+  if colorType == ColorRgb:
+    return 3
+  if colorType == ColorPalette:
+    return 1
+  if colorType == ColorGrayAlpha:
+    return 2
+  if colorType == ColorRgba:
+    return 4
+  return 0
+
+proc pngValidDepth(colorType: int, depth: int): bool =
+  if colorType == ColorGray:
+    return depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16
+  if colorType == ColorPalette:
+    return depth == 1 or depth == 2 or depth == 4 or depth == 8
+  if colorType == ColorRgb or colorType == ColorGrayAlpha or colorType == ColorRgba:
+    return depth == 8 or depth == 16
+  return false
+
+proc pngDescribeColorType(a: Allocator, colorType: int): !string {.propagate.} =
+  if colorType == ColorGray:
+    return concat(a, "серый", "")
+  if colorType == ColorRgb:
+    return concat(a, "RGB", "")
+  if colorType == ColorPalette:
+    return concat(a, "палитра", "")
+  if colorType == ColorGrayAlpha:
+    return concat(a, "серый+альфа", "")
+  if colorType == ColorRgba:
+    return concat(a, "RGBA", "")
+  return concat(a, "неизвестный", "")
+
+proc pngCrcOfChunk(kind: string, payload: string): uint32 =
+  ## CRC-32 считается по типу чанка вместе с данными, без длины.
+  let kb = kind.bytes()
+  let pb = payload.bytes()
+  let s1 = checksums.crc32Update(uint32(0), kb)
+  return checksums.crc32Update(s1, pb)
+
+proc pngBe32(data: string, offset: int): uint32 =
+  let b = data.bytes()
+  let b0 = uint32(b.at(offset))
+  let b1 = uint32(b.at(offset + 1))
+  let b2 = uint32(b.at(offset + 2))
+  let b3 = uint32(b.at(offset + 3))
+  return b0 * uint32(16777216) + b1 * uint32(65536) + b2 * uint32(256) + b3
+
+proc pngSliceEq(sl: Slice[byte], name: string): bool =
+  if sl.len != name.len:
+    return false
+  let nb = name.bytes()
+  var i = 0
+  while i < sl.len:
+    let a = sl.at(i)
+    let b = nb.at(i)
+    if a != b:
+      return false
+    i = i + 1
+  return true
+
+proc pngParseIhdr(data: string, offset: int, length: int): !PngHeader =
+  if length < 13:
+    return fail[PngHeader](error.Invalid, "PNG: IHDR shorter than 13 bytes")
+  let db = data.bytes()
+  let wRaw = pngBe32(data, offset)
+  let hRaw = pngBe32(data, offset + 4)
+  let w = int(wRaw)
+  let h = int(hRaw)
+  let depth = int(db.at(offset + 8))
+  let colorType = int(db.at(offset + 9))
+  let interlace = int(db.at(offset + 12))
+  if w <= 0 or h <= 0:
+    return fail[PngHeader](error.Invalid, "PNG: implausible size")
+  if w > 1000000 or h > 1000000:
+    return fail[PngHeader](error.Invalid, "PNG: size too large")
+  if not pngValidDepth(colorType, depth):
+    return fail[PngHeader](error.Invalid, "PNG: invalid depth for color type")
+  if interlace == 1:
+    return fail[PngHeader](error.Invalid, "PNG: Adam7 interlace is not supported")
+  if interlace != 0:
+    return fail[PngHeader](error.Invalid, "PNG: unknown interlace method")
+  let channels = pngChannelsOf(colorType)
+  var bpp = (channels * depth + 7) / 8
+  if bpp < 1:
+    bpp = 1
+  return PngHeader(width: w, height: h, depth: depth, colorType: colorType,
+                   interlace: interlace, channels: channels, bytesPerPixel: bpp)
+
+proc pngParsePalette(a: Allocator, data: string, offset: int,
+                     length: int): !Seq[Rgba8] {.propagate.} =
+  if length == 0 or (length % 3) != 0:
+    return fail[Seq[Rgba8]](error.Invalid, "PNG: PLTE length is not multiple of three")
+  let count = length / 3
+  if count > 256:
+    return fail[Seq[Rgba8]](error.Invalid, "PNG: palette exceeds 256 colors")
+  var out = newSeq[Rgba8](a, count)
+  errdefer: out.destroy()
+  let db = data.bytes()
+  var i = 0
+  while i < count:
+    let rv = db.at(offset + i * 3)
+    let gv = db.at(offset + i * 3 + 1)
+    let bv = db.at(offset + i * 3 + 2)
+    let px = rgba8(rv, gv, bv, uint8(255))
+    out.set(i, px)
+    i = i + 1
+  return out
+
+proc pngAbs(x: int): int =
+  if x < 0:
+    return 0 - x
+  return x
+
+proc pngPaethPredictor(a: int, b: int, c: int): int =
+  let p = a + b - c
+  let pa = pngAbs(p - a)
+  let pb = pngAbs(p - b)
+  let pc = pngAbs(p - c)
+  if pa <= pb and pa <= pc:
+    return a
+  if pb <= pc:
+    return b
+  return c
+
+proc pngUnfilterRows(a: Allocator, raw: string, rows: int, rowBytes: int,
+                     bytesPerPixel: int): !string {.propagate.} =
+  let expected = (rowBytes + 1) * rows
+  if raw.len < expected:
+    return fail[string](error.Invalid, "PNG: inflated data is shorter than expected")
+  var out = newSeq[uint8](a, rows * rowBytes)
+  defer: out.destroy()
+  let rb = raw.bytes()
+  var y = 0
+  while y < rows:
+    let filterAt = y * (rowBytes + 1)
+    let filter = int(rb.at(filterAt))
+    let source = filterAt + 1
+    let target = y * rowBytes
+    var x = 0
+    while x < rowBytes:
+      let byte = int(rb.at(source + x))
+      var left = 0
+      if x >= bytesPerPixel:
+        left = int(out.get(target + x - bytesPerPixel))
+      var up = 0
+      if y > 0:
+        up = int(out.get(target - rowBytes + x))
+      var upLeft = 0
+      if y > 0 and x >= bytesPerPixel:
+        upLeft = int(out.get(target - rowBytes + x - bytesPerPixel))
+      var value = 0
+      if filter == FilterNone:
+        value = byte
+      elif filter == FilterSub:
+        value = byte + left
+      elif filter == FilterUp:
+        value = byte + up
+      elif filter == FilterAverage:
+        value = byte + (left + up) / 2
+      elif filter == FilterPaeth:
+        value = byte + pngPaethPredictor(left, up, upLeft)
+      else:
+        return fail[string](error.Invalid, "PNG: unknown row filter")
+      let masked = uint8(value % 256)
+      out.set(target + x, masked)
+      x = x + 1
+    y = y + 1
+  let sl = out.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc pngDepthMax(depth: int): int =
+  var value = 1
+  var k = 0
+  while k < depth:
+    value = value * 2
+    k = k + 1
+  return value - 1
+
+proc pngSampleAtOffset(row: string, base: int, channelIndex: int,
+                       depth: int): uint32 =
+  let rb = row.bytes()
+  if depth == 16:
+    let v = rb.at(base + channelIndex * 2)
+    return uint32(v)
+  if depth == 8:
+    let v = rb.at(base + channelIndex)
+    return uint32(v)
+  let bitIndex = channelIndex * depth
+  let byte = rb.at(base + bitIndex / 8)
+  let shift = 8 - depth - (bitIndex % 8)
+  let shifted = bits.shr8(byte, shift)
+  let mask = pngDepthMax(depth)
+  let raw = int(shifted) % (mask + 1)
+  return uint32(raw)
+
+proc pngExpandToRgba(a: Allocator, header: PngHeader,
+                     palette: Seq[Rgba8], transparent: int,
+                     raw: string): !Seq[uint8] {.propagate.} =
+  let rowBytes = (header.width * header.channels * header.depth + 7) / 8
+  let filtered = pngUnfilterRows(a, raw, header.height, rowBytes,
+                                 header.bytesPerPixel)
+  defer: filtered.destroy()
+  var out = newSeq[uint8](a, header.width * header.height * BytesPerPixel)
+  errdefer: out.destroy()
+  let depth = header.depth
+  var y = 0
+  while y < header.height:
+    let base = y * rowBytes
+    var x = 0
+    while x < header.width:
+      let dst = (y * header.width + x) * BytesPerPixel
+      var pixel = transparent8()
+      if header.colorType == ColorGray:
+        let sample = pngSampleAtOffset(filtered, base, x, depth)
+        let v = uint8(sample % uint32(256))
+        var scaled = v
+        if depth < 8:
+          let scaledInt = int(v) * 255 / pngDepthMax(depth)
+          scaled = uint8(scaledInt)
+        var alpha = uint8(255)
+        if transparent >= 0 and int(v) == transparent:
+          alpha = uint8(0)
+        pixel = rgba8(scaled, scaled, scaled, alpha)
+      elif header.colorType == ColorRgb:
+        let sr = pngSampleAtOffset(filtered, base, x * 3, depth)
+        let sg = pngSampleAtOffset(filtered, base, x * 3 + 1, depth)
+        let sb = pngSampleAtOffset(filtered, base, x * 3 + 2, depth)
+        let rv = uint8(sr % uint32(256))
+        let gv = uint8(sg % uint32(256))
+        let bv = uint8(sb % uint32(256))
+        var alpha = uint8(255)
+        if transparent >= 0:
+          let combined = int(rv) * 65536 + int(gv) * 256 + int(bv)
+          if combined == transparent:
+            alpha = uint8(0)
+        pixel = rgba8(rv, gv, bv, alpha)
+      elif header.colorType == ColorPalette:
+        let sample = pngSampleAtOffset(filtered, base, x, depth)
+        let index = int(sample)
+        if index >= palette.len:
+          return fail[Seq[uint8]](error.Invalid, "PNG: palette index out of range")
+        pixel = palette.get(index)
+      elif header.colorType == ColorGrayAlpha:
+        let sv = pngSampleAtOffset(filtered, base, x * 2, depth)
+        let sa = pngSampleAtOffset(filtered, base, x * 2 + 1, depth)
+        let v = uint8(sv % uint32(256))
+        let al = uint8(sa % uint32(256))
+        pixel = rgba8(v, v, v, al)
+      elif header.colorType == ColorRgba:
+        let sr = pngSampleAtOffset(filtered, base, x * 4, depth)
+        let sg = pngSampleAtOffset(filtered, base, x * 4 + 1, depth)
+        let sb = pngSampleAtOffset(filtered, base, x * 4 + 2, depth)
+        let sa = pngSampleAtOffset(filtered, base, x * 4 + 3, depth)
+        pixel = rgba8(uint8(sr % uint32(256)), uint8(sg % uint32(256)),
+                      uint8(sb % uint32(256)), uint8(sa % uint32(256)))
+      out.set(dst, pixel.r)
+      out.set(dst + 1, pixel.g)
+      out.set(dst + 2, pixel.b)
+      out.set(dst + 3, pixel.a)
+      x = x + 1
+    y = y + 1
+  return out
+
+proc decodePng*(a: Allocator, data: string): !Image {.propagate.} =
+  ## Читает PNG.
+  if data.len < 8:
+    return fail[Image](error.Invalid, "PNG: file shorter than signature")
+  let db = data.bytes()
+  var i = 0
+  while i < 8:
+    let got = db.at(i)
+    if got != SignaturePng[i]:
+      return fail[Image](error.Invalid, "PNG: bad signature")
+    i = i + 1
+  var pos = 8
+  var header = PngHeader()
+  var hasHeader = false
+  var palette = Seq[Rgba8]()
+  defer: palette.destroy()
+  var trnsPalette = newSeq[uint8](a, 0)
+  defer: trnsPalette.destroy()
+  var transparent = 0 - 1
+  var idat = newSeq[uint8](a, 0)
+  defer: idat.destroy()
+  var ended = false
+  while pos + 8 <= data.len:
+    let lengthRaw = pngBe32(data, pos)
+    let length = int(lengthRaw)
+    if length < 0 or pos + 12 + length > data.len:
+      return fail[Image](error.Invalid, "PNG: chunk length out of bounds")
+    let kindSl = db.sub(pos + 4, 4)
+    let payloadSl = db.sub(pos + 8, length)
+    let crc1 = checksums.crc32Update(uint32(0), kindSl)
+    let crcActual = checksums.crc32Update(crc1, payloadSl)
+    let stored = pngBe32(data, pos + 8 + length)
+    if crcActual != stored:
+      return fail[Image](error.Invalid, "PNG: chunk CRC mismatch")
+    let payloadOff = pos + 8
+    let kind0 = db.at(pos + 4)
+    pos = pos + 12 + length
+    if pngSliceEq(kindSl, "IHDR"):
+      header = pngParseIhdr(data, payloadOff, length)
+      hasHeader = true
+    elif pngSliceEq(kindSl, "PLTE"):
+      let pal = pngParsePalette(a, data, payloadOff, length)
+      if palette.len > 0:
+        palette.destroy()
+      palette = pal
+    elif pngSliceEq(kindSl, "tRNS"):
+      if hasHeader and header.colorType == ColorPalette:
+        clear(trnsPalette)
+        var j = 0
+        while j < length:
+          let v = db.at(payloadOff + j)
+          add(trnsPalette, v)
+          j = j + 1
+      elif length >= 2:
+        let b0 = int(db.at(payloadOff))
+        let b1 = int(db.at(payloadOff + 1))
+        transparent = b0 * 256 + b1
+    elif pngSliceEq(kindSl, "IDAT"):
+      if not hasHeader:
+        return fail[Image](error.Invalid, "PNG: IDAT before IHDR")
+      var j = 0
+      while j < length:
+        let v = db.at(payloadOff + j)
+        add(idat, v)
+        j = j + 1
+    elif pngSliceEq(kindSl, "IEND"):
+      ended = true
+      break
+    else:
+      if kind0 >= 'A' and kind0 <= 'Z':
+        return fail[Image](error.Invalid, "PNG: unknown critical chunk")
+
+  if not hasHeader:
+    return fail[Image](error.Invalid, "PNG: missing IHDR")
+  if not ended:
+    return fail[Image](error.Invalid, "PNG: truncated before IEND")
+  if idat.len == 0:
+    return fail[Image](error.Invalid, "PNG: missing IDAT")
+
+  if header.colorType == ColorPalette:
+    if palette.len == 0:
+      return fail[Image](error.Invalid, "PNG: palette image without PLTE")
+    let trnsSl = trnsPalette.asSlice()
+    var idx = 0
+    while idx < trnsSl.len and idx < palette.len:
+      var px = palette.get(idx)
+      let av = trnsSl.at(idx)
+      px.a = av
+      palette.set(idx, px)
+      idx = idx + 1
+
+  let rowBytes = (header.width * header.channels * header.depth + 7) / 8
+  let expected = (rowBytes + 1) * header.height
+  let idatSl = idat.asSlice()
+  let idatStr = fromBytePtr(a, idatSl.data, idatSl.len)
+  defer: idatStr.destroy()
+  let raw = zlib.zlibDecompress(a, idatStr, expected)
+  defer: raw.destroy()
+  if raw.len != expected:
+    return fail[Image](error.Invalid, "PNG: inflated size mismatch")
+  let rgba = pngExpandToRgba(a, header, palette, transparent, raw)
+  return Image(width: header.width, height: header.height, pixels: rgba)
+
+proc pngFilterInto(row: Seq[uint8], previous: Seq[uint8], bytesPerPixel: int,
+                   kind: int, target: var Seq[uint8]): void =
+  var x = 0
+  while x < row.len:
+    var left = 0
+    if x >= bytesPerPixel:
+      left = int(row.get(x - bytesPerPixel))
+    var up = 0
+    if previous.len > x:
+      up = int(previous.get(x))
+    var upLeft = 0
+    if previous.len > x and x >= bytesPerPixel:
+      upLeft = int(previous.get(x - bytesPerPixel))
+    var predictor = 0
+    if kind == FilterSub:
+      predictor = left
+    elif kind == FilterUp:
+      predictor = up
+    elif kind == FilterAverage:
+      predictor = (left + up) / 2
+    elif kind == FilterPaeth:
+      predictor = pngPaethPredictor(left, up, upLeft)
+    let rawv = int(row.get(x)) - predictor
+    let masked = ((rawv % 256) + 256) % 256
+    target.set(x, uint8(masked))
+    x = x + 1
+
+proc pngFilterScore(row: Seq[uint8]): int =
+  var total = 0
+  var i = 0
+  while i < row.len:
+    let v = int(row.get(i))
+    if v < 128:
+      total = total + v
+    else:
+      total = total + (256 - v)
+    i = i + 1
+  return total
+
+proc encodePng*(a: Allocator, img: Image): !string {.propagate.} =
+  ## Записывает PNG: RGBA8, без чересстрочности, с адаптивным фильтром.
+  if isEmpty(img):
+    return ""
+  let rowBytes = img.width * BytesPerPixel
+  var raw = newSeq[uint8](a, 0)
+  defer: raw.destroy()
+  var row = newSeq[uint8](a, rowBytes)
+  defer: row.destroy()
+  var previous = newSeq[uint8](a, rowBytes)
+  defer: previous.destroy()
+  var best = newSeq[uint8](a, rowBytes)
+  defer: best.destroy()
+  var candidate = newSeq[uint8](a, rowBytes)
+  defer: candidate.destroy()
+  var z = 0
+  while z < rowBytes:
+    previous.set(z, uint8(0))
+    z = z + 1
+  var y = 0
+  while y < img.height:
+    var x = 0
+    while x < rowBytes:
+      let pxv = img.pixels.get(y * rowBytes + x)
+      row.set(x, pxv)
+      x = x + 1
+    pngFilterInto(row, previous, BytesPerPixel, FilterNone, best)
+    var bestKind = FilterNone
+    var bestScore = pngFilterScore(best)
+    var kind = FilterSub
+    while kind <= FilterPaeth:
+      pngFilterInto(row, previous, BytesPerPixel, kind, candidate)
+      let sc = pngFilterScore(candidate)
+      if sc < bestScore:
+        bestScore = sc
+        bestKind = kind
+        var cp = 0
+        while cp < rowBytes:
+          let cv = candidate.get(cp)
+          best.set(cp, cv)
+          cp = cp + 1
+      kind = kind + 1
+    add(raw, uint8(bestKind))
+    var bi = 0
+    while bi < rowBytes:
+      let bv = best.get(bi)
+      add(raw, bv)
+      bi = bi + 1
+    var pi = 0
+    while pi < rowBytes:
+      let rv = row.get(pi)
+      previous.set(pi, rv)
+      pi = pi + 1
+    y = y + 1
+
+  let rawSl = raw.asSlice()
+  let rawStr = fromBytePtr(a, rawSl.data, rawSl.len)
+  defer: rawStr.destroy()
+  var w = writer.initByteWriter(a, 64 + raw.len / 2)
+  defer: w.destroy()
+  var si = 0
+  while si < 8:
+    let sigv = SignaturePng[si]
+    writer.addU8(w, sigv)
+    si = si + 1
+
+  var chunk = writer.initByteWriter(a, 13)
+  defer: chunk.destroy()
+  writer.addU32be(chunk, uint32(img.width))
+  writer.addU32be(chunk, uint32(img.height))
+  writer.addU8(chunk, uint8(8))
+  writer.addU8(chunk, uint8(ColorRgba))
+  writer.addU8(chunk, uint8(0))
+  writer.addU8(chunk, uint8(0))
+  writer.addU8(chunk, uint8(0))
+  let ihdrPayload = writer.writerToString(a, chunk)
+  defer: ihdrPayload.destroy()
+  let ihdrLen = uint32(ihdrPayload.len)
+  writer.addU32be(w, ihdrLen)
+  writer.addString(w, "IHDR")
+  writer.addString(w, ihdrPayload)
+  let ihdrCrc = pngCrcOfChunk("IHDR", ihdrPayload)
+  writer.addU32be(w, ihdrCrc)
+
+  let payload = zlib.zlibCompress(a, rawStr)
+  defer: payload.destroy()
+  let payloadLen = uint32(payload.len)
+  writer.addU32be(w, payloadLen)
+  writer.addString(w, "IDAT")
+  writer.addString(w, payload)
+  let idatCrc = pngCrcOfChunk("IDAT", payload)
+  writer.addU32be(w, idatCrc)
+
+  writer.addU32be(w, uint32(0))
+  writer.addString(w, "IEND")
+  let iendCrc = pngCrcOfChunk("IEND", "")
+  writer.addU32be(w, iendCrc)
+  return writer.writerToString(a, w)
+
+proc pngInfo*(a: Allocator, data: string): !string {.propagate.} =
+  ## Краткое описание заголовка — для инструментов.
+  if data.len < 33:
+    return concat(a, "PNG: файл короче IHDR", "")
+  let header = pngParseIhdr(data, 16, 13)
+  let ws = textconv.formatIntConv(a, header.width)
+  defer: ws.destroy()
+  let hs = textconv.formatIntConv(a, header.height)
+  defer: hs.destroy()
+  let ds = textconv.formatIntConv(a, header.depth)
+  defer: ds.destroy()
+  let cname = pngDescribeColorType(a, header.colorType)
+  defer: cname.destroy()
+  let s1 = concat(a, "PNG(", ws)
+  defer: s1.destroy()
+  let s2 = concat(a, s1, "x")
+  defer: s2.destroy()
+  let s3 = concat(a, s2, hs)
+  defer: s3.destroy()
+  let s4 = concat(a, s3, ", ")
+  defer: s4.destroy()
+  let s5 = concat(a, s4, cname)
+  defer: s5.destroy()
+  let s6 = concat(a, s5, ", ")
+  defer: s6.destroy()
+  let s7 = concat(a, s6, ds)
+  defer: s7.destroy()
+  return concat(a, s7, " бит)")

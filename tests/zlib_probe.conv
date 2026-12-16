@@ -1,0 +1,14 @@
+{.profile: system.}
+import core/mem
+import core/io
+import cassets/base/zlib as zlib
+
+proc main(): !void {.propagate.} =
+  let a = cAllocator()
+  let src = "hello zlib, hello zlib, 1234567890"
+  let packed = zlib.zlibCompress(a, src)
+  defer: packed.destroy()
+  let out = zlib.zlibDecompress(a, packed, 0)
+  defer: out.destroy()
+  assert(out == src)
+  println("zlib-ok")

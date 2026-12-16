@@ -1,0 +1,79 @@
+{.profile: system.}
+
+# Запись байтов: одна точка сбора бинарного вывода.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import cassets/base/bits
+
+type
+  ByteWriter* = object
+    data*: Seq[uint8]
+    alloc*: Allocator
+
+proc writerDestroy(w: var ByteWriter): void {.destructor.} =
+  w.data.destroy()
+
+proc writerReserve(w: var ByteWriter, n: int): !void {.propagate.} =
+  reserve(w.data, n)
+
+proc initByteWriter*(a: Allocator, capacity: int): !ByteWriter {.propagate.} =
+  var w = ByteWriter(data: newSeq[uint8](a, 0), alloc: a)
+  let cap = capacity
+  if cap > 16:
+    writerReserve(w, cap)
+  return w
+
+proc writerLen*(w: ByteWriter): int =
+  return w.data.len
+
+proc writerToString*(a: Allocator, w: ByteWriter): !string {.propagate.} =
+  let sl = w.data.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc writerAddByte(w: var ByteWriter, value: uint8): !void {.propagate.} =
+  add(w.data, value)
+
+proc addBytes*(w: var ByteWriter, data: Slice[byte]): !void {.propagate.} =
+  var i = 0
+  while i < data.len:
+    writerAddByte(w, data.at(i))
+    i = i + 1
+
+proc addString*(w: var ByteWriter, s: string): !void {.propagate.} =
+  addBytes(w, s.bytes())
+
+proc addU8*(w: var ByteWriter, value: uint8): !void {.propagate.} =
+  writerAddByte(w, value)
+
+proc addU16le*(w: var ByteWriter, value: uint16): !void {.propagate.} =
+  writerAddByte(w, uint8(value % uint16(256)))
+  writerAddByte(w, uint8((value / uint16(256)) % uint16(256)))
+
+proc addU32le*(w: var ByteWriter, value: uint32): !void {.propagate.} =
+  writerAddByte(w, uint8(value % uint32(256)))
+  writerAddByte(w, uint8((value / uint32(256)) % uint32(256)))
+  writerAddByte(w, uint8((value / uint32(65536)) % uint32(256)))
+  writerAddByte(w, uint8((value / uint32(16777216)) % uint32(256)))
+
+proc addU16be*(w: var ByteWriter, value: uint16): !void {.propagate.} =
+  writerAddByte(w, uint8((value / uint16(256)) % uint16(256)))
+  writerAddByte(w, uint8(value % uint16(256)))
+
+proc addU32be*(w: var ByteWriter, value: uint32): !void {.propagate.} =
+  writerAddByte(w, uint8((value / uint32(16777216)) % uint32(256)))
+  writerAddByte(w, uint8((value / uint32(65536)) % uint32(256)))
+  writerAddByte(w, uint8((value / uint32(256)) % uint32(256)))
+  writerAddByte(w, uint8(value % uint32(256)))
+
+proc u8At*(w: ByteWriter, offset: int): uint8 =
+  return w.data.get(offset)
+
+proc u32LeAt*(w: ByteWriter, offset: int): uint32 =
+  let b0 = uint32(w.data.get(offset))
+  let b1 = shl32(uint32(w.data.get(offset + 1)), 8)
+  let b2 = shl32(uint32(w.data.get(offset + 2)), 16)
+  let b3 = shl32(uint32(w.data.get(offset + 3)), 24)
+  return bor32(bor32(b0, b1), bor32(b2, b3))

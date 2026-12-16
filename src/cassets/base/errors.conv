@@ -1,0 +1,28 @@
+{.profile: system.}
+
+# Ошибки библиотеки Cassets в модели ошибок Convulsions.
+#
+# В исходной библиотеке ошибка — иерархия исключений (AssetError/ImageError/...).
+# В Convulsions исключений нет: отказ — значение `!T` с каноническим
+# ErrorCode. Соответствие:
+#   BinaryError, ImageError, FontError, SvgError -> error.Invalid
+#   чтение за границей буфера                    -> error.Bounds
+#   ошибки файлового ввода-вывода                -> error.Io
+
+proc isAssetError(code: ErrorCode): bool =
+  return code == error.Invalid or code == error.Bounds or code == error.Io
+
+proc assetError(): ErrorCode =
+  return error.Invalid
+
+proc binaryError(): ErrorCode =
+  return error.Bounds
+
+proc imageError(): ErrorCode =
+  return error.Invalid
+
+proc fontError(): ErrorCode =
+  return error.Invalid
+
+proc svgError(): ErrorCode =
+  return error.Invalid

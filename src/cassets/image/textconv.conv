@@ -1,0 +1,81 @@
+{.profile: system.}
+
+# Десятичные форматирование и разбор целых без импорта core/fmt:
+# чистая адаптация нужных функций под нужды image/zip.
+# Синтаксис/пустой ввод — error.Invalid; переполнение — error.Bounds.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+
+proc formatIntConv*(a: Allocator, v: int): !string {.propagate.} =
+  var digits = newSeq[uint8](a, 0)
+  defer: digits.destroy()
+  var negative = false
+  var mag = uint64(0)
+  if v < 0:
+    negative = true
+    mag = uint64(0) - uint64(v)
+  else:
+    mag = uint64(v)
+  var x = mag
+  if x == 0:
+    add(digits, uint8(48))
+  else:
+    while x > 0:
+      let d = x % 10
+      let ch = uint8(int(48) + int(d))
+      add(digits, ch)
+      x = x / 10
+  if negative:
+    add(digits, uint8(45))
+  var left = 0
+  var right = digits.len - 1
+  while left < right:
+    let lv = digits.get(left)
+    let rv = digits.get(right)
+    digits.set(left, rv)
+    digits.set(right, lv)
+    left = left + 1
+    right = right - 1
+  let sl = digits.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc parseIntConv*(s: string): !int =
+  let b = s.bytes()
+  if b.len == 0:
+    return fail[int](error.Invalid, "number: empty")
+  var start = 0
+  var negative = false
+  let first = b.at(0)
+  if first == '-':
+    negative = true
+    start = 1
+  elif first == '+':
+    start = 1
+  if start >= b.len:
+    return fail[int](error.Invalid, "number: no digits")
+  var v = uint64(0)
+  var i = start
+  while i < b.len:
+    let c = b.at(i)
+    if c < '0' or c > '9':
+      return fail[int](error.Invalid, "number: not digits")
+    let d = uint64(int(c) - int('0'))
+    let maxU64 = uint64(18446744073709551615)
+    if v > (maxU64 - d) / 10:
+      return fail[int](error.Bounds, "number: overflow")
+    v = v * 10 + d
+    i = i + 1
+  if negative:
+    let minMag = uint64(9223372036854775808)
+    if v > minMag:
+      return fail[int](error.Bounds, "number: overflow")
+    if v == minMag:
+      return 0 - int(v - 1) - 1
+    return 0 - int(v)
+  let maxI64 = uint64(9223372036854775807)
+  if v > maxI64:
+    return fail[int](error.Bounds, "number: overflow")
+  return int(v)

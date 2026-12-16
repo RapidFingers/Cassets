@@ -1,0 +1,172 @@
+{.profile: system.}
+
+# Диспетчер форматов и файловый ввод-вывод картинок.
+#
+# Чтение определяет формат по сигнатуре, запись — по расширению пути.
+# Файловые операции идут через core/file; ошибки ввода-вывода отдаются
+# каноническими кодами (error.Io/error.Invalid) с пути в сообщении нет
+# (сообщения fail — статические литералы).
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import cassets/image/fileio as file
+import cassets/image/image
+import cassets/image/pnm as pnm
+import cassets/image/bmp as bmp
+import cassets/image/png as png
+
+proc imageKind*(data: string): string =
+  ## Какой формат у данных: "png", "bmp", "pnm" или "".
+  let db = data.bytes()
+  if data.len >= 8:
+    let b0 = db.at(0)
+    let b1 = db.at(1)
+    let b2 = db.at(2)
+    let b3 = db.at(3)
+    if b0 == uint8(137) and b1 == uint8(80) and b2 == uint8(78) and b3 == uint8(71):
+      return "png"
+  if data.len >= 2:
+    let c0 = db.at(0)
+    let c1 = db.at(1)
+    if c0 == 'B' and c1 == 'M':
+      return "bmp"
+    if c0 == 'P':
+      if c1 == '5' or c1 == '6' or c1 == '2' or c1 == '3':
+        return "pnm"
+  return ""
+
+proc decodeImage*(a: Allocator, data: string): !Image {.propagate.} =
+  ## Читает картинку из памяти, определяя формат по сигнатуре.
+  let kind = imageKind(data)
+  if kind == "png":
+    let img = png.decodePng(a, data)
+    return img
+  if kind == "bmp":
+    let img = bmp.decodeBmp(a, data)
+    return img
+  if kind == "pnm":
+    let img = pnm.decodePnm(a, data)
+    return img
+  return fail[Image](error.Invalid, "image: unknown format signature")
+
+proc formatsHasExtension(path: string, ext: string): bool =
+  ## Сравнение расширения с литералом без учёта ASCII-регистра.
+  let b = path.bytes()
+  var dot = 0 - 1
+  var slash = 0 - 1
+  var i = 0
+  while i < b.len:
+    let ch = b.at(i)
+    if ch == '.':
+      dot = i
+    elif ch == '/' or ch == '\\':
+      slash = i
+    i = i + 1
+  if dot < 0 or dot <= slash:
+    return false
+  let extLen = b.len - dot
+  if extLen != ext.len:
+    return false
+  let eb = ext.bytes()
+  var j = 0
+  while j < extLen:
+    let c1 = b.at(dot + j)
+    let c2 = eb.at(j)
+    var l1 = c1
+    if c1 >= 'A' and c1 <= 'Z':
+      l1 = uint8(int(c1) + 32)
+    if l1 != c2:
+      return false
+    j = j + 1
+  return true
+
+proc encodeImage*(a: Allocator, img: Image, path: string): !string {.propagate.} =
+  ## Готовит картинку к записи по расширению пути.
+  if formatsHasExtension(path, ".png"):
+    let res = png.encodePng(a, img)
+    return res
+  if formatsHasExtension(path, ".bmp"):
+    let res = bmp.encodeBmp(a, img, 32, false, 2835)
+    return res
+  if formatsHasExtension(path, ".pnm") or formatsHasExtension(path, ".ppm"):
+    let res = pnm.encodePnm(a, img)
+    return res
+  return fail[string](error.Invalid, "image: unsupported extension for writing")
+
+proc readFileOrError(a: Allocator, path: string): !string {.propagate.} =
+  var seqBytes = file.fileReadAll(a, path)
+  defer: seqBytes.destroy()
+  let sl = seqBytes.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc writeFileOrError(a: Allocator, path: string, data: string): !void {.propagate.} =
+  let sl = data.bytes()
+  file.fileWriteAll(a, path, sl)
+
+proc readImage*(a: Allocator, path: string): !Image {.propagate.} =
+  ## Читает картинку из файла: PNG, BMP или PNM — по сигнатуре.
+  let data = readFileOrError(a, path)
+  defer: data.destroy()
+  let img = decodeImage(a, data)
+  return img
+
+proc writeImage*(a: Allocator, img: Image, path: string): !void {.propagate.} =
+  ## Пишет картинку в файл, выбирая формат по расширению.
+  let data = encodeImage(a, img, path)
+  defer: data.destroy()
+  writeFileOrError(a, path, data)
+
+proc readPng*(a: Allocator, path: string): !Image {.propagate.} =
+  ## Читает именно PNG: формат проверяется сигнатурой.
+  let data = readFileOrError(a, path)
+  defer: data.destroy()
+  if imageKind(data) != "png":
+    return fail[Image](error.Invalid, "image: file is not PNG")
+  let img = png.decodePng(a, data)
+  return img
+
+proc writePng*(a: Allocator, img: Image, path: string): !void {.propagate.} =
+  ## Пишет PNG.
+  let data = png.encodePng(a, img)
+  defer: data.destroy()
+  writeFileOrError(a, path, data)
+
+proc readBmp*(a: Allocator, path: string): !Image {.propagate.} =
+  ## Читает именно BMP.
+  let data = readFileOrError(a, path)
+  defer: data.destroy()
+  if imageKind(data) != "bmp":
+    return fail[Image](error.Invalid, "image: file is not BMP")
+  let img = bmp.decodeBmp(a, data)
+  return img
+
+proc writeBmp*(a: Allocator, img: Image, path: string, bpp: int,
+               topDown: bool, dpi: int): !void {.propagate.} =
+  ## Пишет BMP с заданными параметрами (24/32 бита, topDown, dpi).
+  let data = bmp.encodeBmp(a, img, bpp, topDown, dpi)
+  defer: data.destroy()
+  writeFileOrError(a, path, data)
+
+proc readPnm*(a: Allocator, path: string): !Image {.propagate.} =
+  ## Читает PNM (P6 или P5).
+  let data = readFileOrError(a, path)
+  defer: data.destroy()
+  if imageKind(data) != "pnm":
+    return fail[Image](error.Invalid, "image: file is not PNM")
+  let img = pnm.decodePnm(a, data)
+  return img
+
+proc writePnm*(a: Allocator, img: Image, path: string): !void {.propagate.} =
+  ## Пишет PNM (P6).
+  let data = pnm.encodePnm(a, img)
+  defer: data.destroy()
+  writeFileOrError(a, path, data)
+
+proc writePgm*(a: Allocator, path: string, width: int, height: int,
+               data: Slice[byte]): !void {.propagate.} =
+  ## Пишет PGM (P5): поле расстояния или другая одноканальная картинка.
+  let enc = pnm.encodePgm(a, width, height, data)
+  defer: enc.destroy()
+  writeFileOrError(a, path, enc)

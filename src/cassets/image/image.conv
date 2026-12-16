@@ -1,0 +1,143 @@
+{.profile: system.}
+
+# Картинка на CPU: пиксели и доступ к ним.
+#
+# Одна раскладка на все форматы: RGBA8, четыре байта на пиксель, строки
+# сверху вниз. Image — value-объект; владеющий Seq[uint8] освобождается
+# imageDestroy (через .destroy()). Функции, создающие картинку, принимают
+# Allocator первым параметром.
+
+import core/mem
+import core/string
+import core/seq
+import cassets/image/textconv as textconv
+import cassets/image/pixels as pixels
+
+type
+  Image* = object
+    ## Картинка RGBA8 без премультиплая.
+    width*: int
+    height*: int
+    pixels*: Seq[uint8]
+      ## По четыре байта на пиксель, строки сверху вниз.
+
+const
+  BytesPerPixel* = 4
+    ## Сколько байт занимает пиксель: RGBA8.
+
+proc imageDestroy*(img: var Image): void {.destructor.} =
+  img.pixels.destroy()
+  img = Image()
+
+proc imageMin(x: int, y: int): int =
+  if x < y:
+    return x
+  return y
+
+proc imageMax(x: int, y: int): int =
+  if x > y:
+    return x
+  return y
+
+# ---------------------------------------------------------------------------
+# Создание
+# ---------------------------------------------------------------------------
+
+proc isEmpty*(img: Image): bool =
+  ## В картинке нет пикселей.
+  return img.width <= 0 or img.height <= 0
+
+proc checkSize(width: int, height: int, what: string): !void {.propagate.} =
+  ## Размер обязан быть осмысленным до выделения памяти.
+  if width < 0 or height < 0:
+    fail[void](error.Invalid, "image: negative size")
+  if width > 0 and height > 0:
+    let bytes = uint64(width) * uint64(height) * uint64(BytesPerPixel)
+    if bytes > uint64(9223372036854775807):
+      fail[void](error.Invalid, "image: size too large")
+
+proc clearImage*(img: var Image, color: pixels.Rgba8): void =
+  ## Заливает картинку цветом.
+  let total = img.width * img.height * BytesPerPixel
+  if img.pixels.len >= total:
+    var i = 0
+    let count = img.width * img.height
+    while i < count:
+      let at = i * BytesPerPixel
+      img.pixels.set(at, color.r)
+      img.pixels.set(at + 1, color.g)
+      img.pixels.set(at + 2, color.b)
+      img.pixels.set(at + 3, color.a)
+      i = i + 1
+
+proc newImage*(a: Allocator, width: int, height: int,
+               fill: pixels.Rgba8): !Image {.propagate.} =
+  ## Пустая картинка, залитая цветом.
+  checkSize(width, height, "image")
+  let w = imageMax(width, 0)
+  let h = imageMax(height, 0)
+  let count = w * h * BytesPerPixel
+  let px = newSeq[uint8](a, count)
+  errdefer: px.destroy()
+  var img = Image(width: w, height: h, pixels: px)
+  if fill.a > 0:
+    clearImage(img, fill)
+  return img
+
+proc newImageEmpty*(a: Allocator, width: int, height: int): !Image {.propagate.} =
+  ## Пустая картинка, заполненная прозрачным.
+  let img = newImage(a, width, height, pixels.transparent8())
+  return img
+
+proc fromPixels*(a: Allocator, width: int, height: int,
+                 pixelsData: Seq[uint8]): !Image {.propagate.} =
+  ## Картинка из готовых байтов: их должно быть ровно на размер.
+  ## Забирает владение pixelsData; при ошибке освобождает его.
+  errdefer: pixelsData.destroy()
+  checkSize(width, height, "image")
+  let needed = width * height * BytesPerPixel
+  if pixelsData.len != needed:
+    return fail[Image](error.Invalid, "image: pixel buffer size mismatch")
+  return Image(width: width, height: height, pixels: pixelsData)
+
+# ---------------------------------------------------------------------------
+# Пиксели
+# ---------------------------------------------------------------------------
+
+proc pixelAt*(img: Image, x: int, y: int): pixels.Rgba8 =
+  ## Пиксель по координатам; за пределами — прозрачный.
+  if x < 0 or y < 0 or x >= img.width or y >= img.height:
+    return pixels.transparent8()
+  let at = (y * img.width + x) * BytesPerPixel
+  let r = img.pixels.get(at)
+  let g = img.pixels.get(at + 1)
+  let b = img.pixels.get(at + 2)
+  let al = img.pixels.get(at + 3)
+  return pixels.rgba8(r, g, b, al)
+
+proc putPixel*(img: var Image, x: int, y: int, color: pixels.Rgba8): void =
+  ## Записывает пиксель без смешивания.
+  if x >= 0 and y >= 0 and x < img.width and y < img.height:
+    let at = (y * img.width + x) * BytesPerPixel
+    img.pixels.set(at, color.r)
+    img.pixels.set(at + 1, color.g)
+    img.pixels.set(at + 2, color.b)
+    img.pixels.set(at + 3, color.a)
+
+# ---------------------------------------------------------------------------
+# Описание
+# ---------------------------------------------------------------------------
+
+proc describeImage*(a: Allocator, img: Image): !string {.propagate.} =
+  ## Размер картинки — для сообщений.
+  let ws = textconv.formatIntConv(a, img.width)
+  defer: ws.destroy()
+  let hs = textconv.formatIntConv(a, img.height)
+  defer: hs.destroy()
+  let s1 = concat(a, "Image(", ws)
+  defer: s1.destroy()
+  let s2 = concat(a, s1, "x")
+  defer: s2.destroy()
+  let s3 = concat(a, s2, hs)
+  defer: s3.destroy()
+  return concat(a, s3, ")")

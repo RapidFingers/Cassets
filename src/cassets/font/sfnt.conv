@@ -1,0 +1,386 @@
+{.profile: system.}
+
+# Контейнер шрифта: сигнатура, каталог таблиц, коллекции TTC.
+#
+# Модуль знает только структуру файла — какие в нём таблицы и где они лежат.
+# Содержимое таблиц разбирают cmap, glyf, metrics и kern.
+#
+# Адаптация владения: Sfnt — ptr-объект, создаваемый openSfnt через a.create;
+# объект владеет копией данных, строкой flavor и Seq записей каталога.
+# Освобождение — closeSfnt(sfnt) (поля + сам объект).
+# Сообщения fail в Convulsions обязаны быть строковыми литералами,
+# поэтому динамические детали (номер таблицы/смещение) не подставляются.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import core/file as fileio
+import cassets/base/binary as binary
+import cassets/base/errors as errors
+
+type
+  FaceKind* = enum
+    ## Чем нарисованы контуры глифов.
+    fkTrueType
+      ## Квадратичные контуры в таблице glyf — поддерживаемый вид.
+    fkCff
+      ## Кубические контуры в таблице CFF. Не поддерживается.
+    fkUnknown
+
+  TableRecord* = object
+    ## Одна таблица в файле.
+    tag*: string
+    offset*, length*: int
+    checkSum*: uint32
+
+  Sfnt* = object
+    ## Открытый файл шрифта с каталогом таблиц.
+    data*: string
+    reader*: binary.Reader
+    flavor*: string
+      ## Сигнатура файла как есть: например, OTTO у CFF-шрифта.
+    kind*: FaceKind
+    faceIndex*: int
+    faceCount*: int
+    alloc*: Allocator
+    tables*: Seq[TableRecord]
+      ## Каталог таблиц (порядок файла, поиск линейный — таблиц не больше 512).
+
+const
+  TagTrue* = "true"
+  TagOtto* = "OTTO"
+  TagTyp1* = "typ1"
+  TagTtcf* = "ttcf"
+  TagWoff* = "wOFF"
+  TagWoff2* = "wOF2"
+
+# ---------------------------------------------------------------------------
+# Сигнатуры
+# ---------------------------------------------------------------------------
+
+proc byteMatches(data: string, offset: int, tag: string): bool =
+  ## Совпадают ли 4 байта по смещению с ASCII-тегом.
+  if tag.len != 4:
+    return false
+  if offset < 0 or offset + 4 > data.len:
+    return false
+  let b = data.bytes()
+  let t = tag.bytes()
+  let m0 = b.at(offset) == t.at(0)
+  let m1 = b.at(offset + 1) == t.at(1)
+  let m2 = b.at(offset + 2) == t.at(2)
+  let m3 = b.at(offset + 3) == t.at(3)
+  return m0 and m1 and m2 and m3
+
+proc isTrueTypeAt(data: string, offset: int): bool =
+  ## Классическая сигнатура TrueType: байты 0x00 0x01 0x00 0x00.
+  if offset < 0 or offset + 4 > data.len:
+    return false
+  let b = data.bytes()
+  let m0 = b.at(offset) == uint8(0)
+  let m1 = b.at(offset + 1) == uint8(1)
+  let m2 = b.at(offset + 2) == uint8(0)
+  let m3 = b.at(offset + 3) == uint8(0)
+  return m0 and m1 and m2 and m3
+
+proc flavorAt(a: Allocator, data: string, offset: int): !string {.propagate.} =
+  ## Сигнатура файла в читаемом виде.
+  if isTrueTypeAt(data, offset):
+    return "trueType"
+  if offset >= 0 and offset + 4 <= data.len:
+    return substring(a, data, offset, 4)
+  return "?"
+
+proc describeKind*(kind: FaceKind): string =
+  ## Название вида контуров для сообщений.
+  if kind == fkTrueType:
+    return "TrueType (glyf)"
+  if kind == fkCff:
+    return "CFF (OTTO)"
+  return "неизвестный"
+
+# ---------------------------------------------------------------------------
+# Вспомогательные
+# ---------------------------------------------------------------------------
+
+proc fmtInt*(a: Allocator, v: int): !string {.propagate.} =
+  ## Десятичное представление int (локальная замена core/fmt без лишних импортов).
+  var digits = newSeq[byte](a, 0)
+  defer: digits.destroy()
+  var neg = false
+  var mag = v
+  if mag < 0:
+    neg = true
+    mag = 0 - mag
+  if mag == 0:
+    digits.add(uint8(48))
+  else:
+    while mag > 0:
+      let d = mag % 10
+      digits.add(uint8(48 + d))
+      mag = mag / 10
+  if neg:
+    digits.add(uint8(45))
+  var out = newSeq[byte](a, 0)
+  defer: out.destroy()
+  var i = digits.len - 1
+  while i >= 0:
+    let ch = digits.get(i)
+    out.add(ch)
+    i = i - 1
+  let sl = out.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc appendStr*(dst: var string, a: Allocator, part: string): !void {.propagate.} =
+  ## Дописывает часть строки, освобождая прежнее значение.
+  let joined = concat(a, dst, part)
+  dst.destroy()
+  dst = joined
+
+proc readU16*(r: binary.Reader, offset: int, what: string): !int {.propagate.} =
+  let v = binary.u16At(r, offset, what)
+  return int(v)
+
+proc readI16*(r: binary.Reader, offset: int, what: string): !int {.propagate.} =
+  let v = binary.i16At(r, offset, what)
+  return int(v)
+
+proc readU32*(r: binary.Reader, offset: int, what: string): !int {.propagate.} =
+  let v = binary.u32At(r, offset, what)
+  return int(v)
+
+proc readU8*(r: binary.Reader, offset: int, what: string): !int {.propagate.} =
+  let v = binary.u8At(r, offset, what)
+  return int(v)
+
+proc readI8*(r: binary.Reader, offset: int, what: string): !int {.propagate.} =
+  let v = binary.i8At(r, offset, what)
+  return int(v)
+
+proc sfntIsNull(sfnt: ptr Sfnt): bool =
+  let p = cast[ptr char](sfnt)
+  return ptrAddr(p) == 0
+
+proc findTable(sfnt: ptr Sfnt, tag: string): int =
+  ## Индекс записи каталога или -1.
+  var i = 0
+  while i < sfnt.tables.len:
+    let rec = sfnt.tables.get(i)
+    if equal(rec.tag, tag):
+      return i
+    i = i + 1
+  return 0 - 1
+
+# ---------------------------------------------------------------------------
+# Открытие
+# ---------------------------------------------------------------------------
+
+proc readDirectory(sfnt: ptr Sfnt, a: Allocator, directory: int): !void {.propagate.} =
+  ## Читает каталог таблиц по абсолютному смещению.
+  ##
+  ## В обычном файле каталог стоит сразу за сигнатурой, в коллекции TTC —
+  ## по смещению из её заголовка. Смещения самих таблиц всегда считаются от
+  ## начала файла, а не от каталога.
+  if directory < 0 or directory + 12 > sfnt.data.len:
+    fail[void](error.Invalid, "шрифт повреждён: каталог таблиц вне файла")
+  let r = sfnt.reader
+  let actualFlavor = flavorAt(a, sfnt.data, directory)
+  sfnt.flavor = actualFlavor
+  if equal(actualFlavor, "trueType") or equal(actualFlavor, TagTrue):
+    sfnt.kind = fkTrueType
+  elif equal(actualFlavor, TagOtto):
+    sfnt.kind = fkCff
+    fail[void](error.Invalid, "шрифт не поддерживается: CFF (OTTO), нужен TrueType (glyf)")
+  elif equal(actualFlavor, TagTyp1):
+    sfnt.kind = fkUnknown
+    fail[void](error.Invalid, "шрифт не поддерживается: контуры Type 1")
+  else:
+    sfnt.kind = fkUnknown
+    fail[void](error.Invalid, "шрифт не поддерживается: ожидался TrueType или TTC")
+
+  let numTables = readU16(r, directory + 4, "число таблиц")
+  if numTables <= 0 or numTables > 512:
+    fail[void](error.Invalid, "шрифт повреждён: неправдоподобное число таблиц")
+  let records = directory + 12
+  var i = 0
+  while i < numTables:
+    let at = records + i * 16
+    binary.require(r, at, 16, "запись каталога таблиц")
+    let checkSum = binary.u32At(r, at + 4, "контрольная сумма")
+    let offset = readU32(r, at + 8, "смещение таблицы")
+    let length = readU32(r, at + 12, "длина таблицы")
+    # Нулевая длина у настоящих таблиц не встречается: пустую запись пропускаем.
+    if length != 0:
+      if offset < 0 or length < 0 or offset + length > sfnt.data.len:
+        fail[void](error.Invalid, "шрифт повреждён: таблица выходит за пределы файла")
+      let tg = binary.tag(a, r, at, "тег таблицы")
+      if findTable(sfnt, tg) >= 0:
+        tg.destroy()
+      else:
+        sfnt.tables.add(TableRecord(tag: tg, offset: offset,
+                                    length: length, checkSum: checkSum))
+    i = i + 1
+
+proc clearSfnt(s: ptr Sfnt): void =
+  ## Освобождает владеющие поля Sfnt (data, flavor, records).
+  ## Поле reader.data — псевдоним data, отдельно не освобождается.
+  s.data.destroy()
+  s.flavor.destroy()
+  s.tables.destroy()
+
+proc openSfnt*(a: Allocator, data: string, faceIndex: int): !ptr Sfnt {.propagate.} =
+  ## Открывает шрифт из памяти. faceIndex нужен для коллекций TTC.
+  if data.len < 12:
+    return fail[ptr Sfnt](error.Invalid, "шрифт повреждён: файл короче заголовка")
+  let s = a.create(Sfnt)
+  errdefer: a.free(s)
+  errdefer: clearSfnt(s)
+
+  let owned = substring(a, data, 0, data.len)
+  s.data = owned
+  s.reader = binary.reader(owned)
+  s.alloc = a
+  s.faceIndex = 0
+  s.faceCount = 1
+  s.kind = fkUnknown
+  s.tables = newSeq[TableRecord](a, 0)
+
+  if byteMatches(owned, 0, TagTtcf):
+    let r = s.reader
+    let numFonts = readU32(r, 8, "число начертаний в коллекции")
+    if numFonts <= 0 or numFonts > 4096:
+      return fail[ptr Sfnt](error.Invalid, "коллекция TTC повреждена: неправдоподобное число начертаний")
+    if faceIndex < 0 or faceIndex >= numFonts:
+      return fail[ptr Sfnt](error.Invalid, "индекс начертания вне коллекции TTC")
+    let at = 12 + faceIndex * 4
+    binary.require(r, at, 4, "смещение начертания в коллекции")
+    let directory = readU32(r, at, "смещение каталога начертания")
+    s.faceCount = numFonts
+    s.faceIndex = faceIndex
+    readDirectory(s, a, directory)
+    return s
+
+  if byteMatches(owned, 0, TagWoff) or byteMatches(owned, 0, TagWoff2):
+    return fail[ptr Sfnt](error.Invalid, "WOFF/WOFF2 — сжатый контейнер, нужно распаковать")
+  readDirectory(s, a, 0)
+  return s
+
+proc readFontFile*(a: Allocator, path: string): !string {.propagate.} =
+  ## Читает файл шрифта целиком в строку.
+  let raw = fileio.readFile(a, path)
+  defer: raw.destroy()
+  let sl = raw.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc openSfntFile*(a: Allocator, path: string, faceIndex: int): !ptr Sfnt {.propagate.} =
+  ## Открывает шрифт из файла.
+  let data = readFontFile(a, path)
+  defer: data.destroy()
+  return openSfnt(a, data, faceIndex)
+
+proc closeSfnt*(sfnt: ptr Sfnt): void =
+  ## Освобождает поля Sfnt и сам объект.
+  ## Указатель должен быть получен из openSfnt/openSfntFile.
+  if not sfntIsNull(sfnt):
+    let a = sfnt.alloc
+    clearSfnt(sfnt)
+    a.free(sfnt)
+
+# ---------------------------------------------------------------------------
+# Таблицы
+# ---------------------------------------------------------------------------
+
+proc hasTable*(sfnt: ptr Sfnt, tag: string): bool =
+  ## Есть ли таблица в файле.
+  if sfntIsNull(sfnt):
+    return false
+  return findTable(sfnt, tag) >= 0
+
+proc table*(sfnt: ptr Sfnt, tag: string): !TableRecord =
+  ## Запись каталога таблицы. Строка tag в результате заимствована у Sfnt.
+  ## Отсутствие обязательной таблицы — повреждённый файл.
+  if sfntIsNull(sfnt):
+    return fail[TableRecord](error.Invalid, "Sfnt не открыт")
+  let idx = findTable(sfnt, tag)
+  if idx < 0:
+    return fail[TableRecord](error.Invalid, "в шрифте нет обязательной таблицы")
+  return sfnt.tables.get(idx)
+
+proc tableData*(a: Allocator, sfnt: ptr Sfnt, tag: string): !string {.propagate.} =
+  ## Копия содержимого таблицы.
+  let rec = table(sfnt, tag)
+  return binary.bytesAt(a, sfnt.reader, rec.offset, rec.length, "таблица")
+
+proc tableStart*(sfnt: ptr Sfnt, tag: string): !int {.propagate.} =
+  ## Абсолютное смещение таблицы в данных файла.
+  let rec = table(sfnt, tag)
+  return rec.offset
+
+proc tableLen*(sfnt: ptr Sfnt, tag: string): !int {.propagate.} =
+  ## Длина таблицы в байтах.
+  let rec = table(sfnt, tag)
+  return rec.length
+
+proc tableEnd*(sfnt: ptr Sfnt, tag: string): !int {.propagate.} =
+  ## Смещение сразу за таблицей.
+  let rec = table(sfnt, tag)
+  return rec.offset + rec.length
+
+proc strLess(x: string, y: string): bool =
+  let xb = x.bytes()
+  let yb = y.bytes()
+  var n = yb.len
+  if xb.len < n:
+    n = xb.len
+  var i = 0
+  while i < n:
+    if xb.at(i) != yb.at(i):
+      return xb.at(i) < yb.at(i)
+    i = i + 1
+  return xb.len < yb.len
+
+proc describe*(a: Allocator, sfnt: ptr Sfnt): !string {.propagate.} =
+  ## Краткое описание файла — для логов и отладочного вывода.
+  let count = sfnt.tables.len
+  var idxs = newSeq[int](a, count)
+  defer: idxs.destroy()
+  var i = 0
+  while i < count:
+    idxs.set(i, i)
+    i = i + 1
+  # Сортировка вставками по тегу: таблиц в шрифте немного.
+  i = 1
+  while i < count:
+    let cur = idxs.get(i)
+    let curRec = sfnt.tables.get(cur)
+    var j = i - 1
+    var go = true
+    while j >= 0 and go:
+      let prevIdx = idxs.get(j)
+      let prevRec = sfnt.tables.get(prevIdx)
+      if strLess(curRec.tag, prevRec.tag):
+        idxs.set(j + 1, prevIdx)
+        j = j - 1
+      else:
+        go = false
+    idxs.set(j + 1, cur)
+    i = i + 1
+
+  let numText = fmtInt(a, count)
+  defer: numText.destroy()
+  var acc = concat(a, "Sfnt(", describeKind(sfnt.kind))
+  errdefer: acc.destroy()
+  appendStr(acc, a, ", таблиц ")
+  appendStr(acc, a, numText)
+  appendStr(acc, a, ": ")
+  i = 0
+  while i < count:
+    if i > 0:
+      appendStr(acc, a, ", ")
+    let idx = idxs.get(i)
+    let rec = sfnt.tables.get(idx)
+    appendStr(acc, a, rec.tag)
+    i = i + 1
+  appendStr(acc, a, ")")
+  return acc

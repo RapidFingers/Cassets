@@ -1,0 +1,109 @@
+{.profile: system.}
+
+# Таблица kern: расстояние между парами глифов.
+#
+# Поддерживается kern версии 0, подтаблицы формата 0 (плоский список пар).
+# Только горизонтальный парный кернинг; GPOS/лигатуры не поддерживаются.
+#
+# Адаптация: KernTable — value-объект с Table[int64, int]; создаётся
+# emptyKernTable(a) / loadKern(a, sfnt); освобождается kern.destroy()
+# (или kern.pairs.destroy()).
+
+import core/mem
+import core/table
+import core/option
+import cassets/base/binary as binary
+import cassets/base/errors as errors
+import cassets/font/sfnt as sfnt
+
+type
+  KernTable* = object
+    ## Пары глифов с поправками в единицах шрифта.
+    pairs*: Table[int64, int]
+    count*: int
+      ## Сколько пар прочитано — для отладочного вывода.
+
+const
+  KernVersion0 = 0
+  KernFormat0 = 0
+
+proc pairKey*(left: int, right: int): int64 =
+  ## Ключ пары: два индекса глифа в одном числе.
+  var r = right % 65536
+  if r < 0:
+    r = r + 65536
+  return int64(left) * int64(4294967296) + int64(r)
+
+proc emptyKernTable*(a: Allocator): !KernTable {.propagate.} =
+  ## Пустая таблица: шрифт без кернинга — обычное дело.
+  let pairs = newTable[int64, int](a)
+  return KernTable(pairs: pairs, count: 0)
+
+proc parseFormat0(kern: var KernTable, s: ptr sfnt.Sfnt, start: int, length: int): !void {.propagate.} =
+  ## Читает подтаблицу формата 0: nPairs записей по шесть байт.
+  if length >= 14:
+    let r = s.reader
+    let nPairs = sfnt.readU16(r, start + 6, "число пар kern")
+    if nPairs > 0 and nPairs <= 65535:
+      let records = start + 14
+      if records + nPairs * 6 <= start + length:
+        var i = 0
+        while i < nPairs:
+          let at = records + i * 6
+          let left = sfnt.readU16(r, at, "левый глиф kern")
+          let right = sfnt.readU16(r, at + 2, "правый глиф kern")
+          let value = sfnt.readI16(r, at + 4, "поправка kern")
+          if value != 0:
+            let key = pairKey(left, right)
+            let existing = kern.pairs.lookup(key)
+            var base = 0
+            if existing.has:
+              base = existing.value
+            kern.pairs.put(key, base + value)
+            kern.count = kern.count + 1
+          i = i + 1
+
+proc loadKern*(a: Allocator, s: ptr sfnt.Sfnt): !KernTable {.propagate.} =
+  ## Читает таблицу kern, если она есть. Apple-версия (1.0) игнорируется.
+  var kern = emptyKernTable(a)
+  errdefer: kern.destroy()
+  if not sfnt.hasTable(s, "kern"):
+    return kern
+  let r = s.reader
+  let base = sfnt.tableStart(s, "kern")
+  let kernLen = sfnt.tableLen(s, "kern")
+  if kernLen >= 4:
+    let version = sfnt.readU16(r, base, "версия kern")
+    if version == KernVersion0:
+      let nTables = sfnt.readU16(r, base + 2, "число подтаблиц kern")
+      if nTables > 0 and nTables <= 256:
+        var pos = base + 4
+        var t = 0
+        var go = true
+        while t < nTables and go:
+          if pos + 6 > base + kernLen:
+            go = false
+          else:
+            let subVersion = sfnt.readU16(r, pos, "версия подтаблицы kern")
+            let subLength = sfnt.readU16(r, pos + 2, "длина подтаблицы kern")
+            let coverage = sfnt.readU16(r, pos + 4, "покрытие kern")
+            if subLength <= 0 or pos + subLength > base + kernLen:
+              go = false
+            else:
+              let format = coverage / 256
+              let horizontal = coverage % 2 != 0
+              let minimum = coverage % 4 >= 2
+              if subVersion == 0 and format == KernFormat0 and horizontal and not minimum:
+                parseFormat0(kern, s, pos, subLength)
+              pos = pos + subLength
+              t = t + 1
+  return kern
+
+proc kerning*(kern: KernTable, left: int, right: int): int =
+  ## Поправка между двумя глифами в единицах шрифта.
+  ## Ноль — обычный ответ: кернинг задан далеко не для всех пар.
+  let key = pairKey(left, right)
+  let opt = kern.pairs.lookup(key)
+  if opt.has:
+    return opt.value
+  return 0

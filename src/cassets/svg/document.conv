@@ -1,0 +1,1359 @@
+{.profile: system.}
+
+# Документ SVG: из разметки — дерево узлов, готовых к отрисовке.
+#
+# Адаптация владения:
+#   * дерево хранится ареной SvgDocument.nodes (Seq[SvgNode]); дети — индексы
+#     Seq[int] (children), поэтому ссылки на узлы не висят в ptr.
+#   * SvgNode.dash заменён парой dashStart/dashCount в SvgDocument.dashData
+#     (общий пул), чтобы копии стиля не делили владение Seq.
+#   * xmlFillRef/xmlStrokeRef — Slice[byte] на строку XML-документа; валидны
+#     на время parseSvgDocument (второй проход resolvePaints до его конца).
+#   * SvgPaint.stops у градиента принадлежит конкретному узлу; у сплошных
+#     красок stops пуст (нулевой Seq), поэтому копирование стиля безопасно.
+#   * clipChain при наследовании клонируется (copyPath) — каждый узел владеет
+#     своими контурами.
+#   * нет перегрузок: root -> rootIndex, children -> childrenSlice,
+#     ofTag(node) -> ofTagNode, warnings -> warningsSlice.
+#   * сообщения fail — статические литералы.
+
+import core/mem
+import core/seq
+import core/slice
+import core/string
+import core/table
+import core/option
+import cassets/svg/xml
+import cassets/svg/geometry
+import cassets/svg/color
+import cassets/svg/transform
+import cassets/svg/pathdata
+
+export from cassets/svg/xml
+export from cassets/svg/geometry
+export from cassets/svg/color
+export from cassets/svg/transform
+export from cassets/svg/pathdata
+
+const
+  MaxUseDepth*: int = 16
+  MaxNodes*: int = 100000
+
+type
+  SvgTag* = enum
+    seSvg
+    seG
+    sePath
+    seRect
+    seCircle
+    seEllipse
+    seLine
+    sePolyline
+    sePolygon
+    seUse
+
+  SvgNode* = object
+    tag*: SvgTag
+    id*: string
+    path*: SvgPath
+    fill*: SvgPaint
+    strokePaint*: SvgPaint
+    fillRule*: bool
+    strokeWidth*, miterLimit*: float32
+    join*, cap*: int
+    dashStart*, dashCount*: int
+    dashOffset*: float32
+    localTransform*, worldTransform*: SvgAffine
+    opacity*, worldOpacity*: float32
+    clip*: SvgPath
+    hasClip*: bool
+    clipChain*: Seq[SvgPath]
+    children*: Seq[int]
+    xmlFillRef*: Slice[byte]
+    xmlStrokeRef*: Slice[byte]
+
+  SvgDocument* = object
+    alloc*: Allocator
+    nodes*: Seq[SvgNode]
+    rootIdx*: int
+    width*, height*: int
+    hasViewBox*: bool
+    viewBox*: array[4, float32]
+    preserve*: PreserveAspectRatio
+    ids*: Table[string, int]
+    warnings*: Seq[string]
+    name*: string
+    nodeCounter*: int
+    dashData*: Seq[float32]
+
+  Style = object
+    fill: SvgPaint
+    strokePaint: SvgPaint
+    strokeWidth: float32
+    miterLimit: float32
+    join: int
+    cap: int
+    dashStart: int
+    dashCount: int
+    dashOffset: float32
+    fillRule: bool
+    color: array[4, float32]
+    visible: bool
+    fillRef: Slice[byte]
+    strokeRef: Slice[byte]
+
+  Prop = object
+    name: Slice[byte]
+    value: Slice[byte]
+
+  Builder = object
+    doc: SvgDocument
+    xml: XmlDocument
+    byId: Table[string, int]
+    useStack: Seq[string]
+    useDepth: int
+
+proc isSpaceByte(b: byte): bool =
+  return b == ' ' or b == '\t' or b == '\r' or b == '\n'
+
+proc lowerByte(b: byte): byte =
+  if b >= 'A' and b <= 'Z':
+    return byte(int(b) + 32)
+  return b
+
+proc sliceTrim(sl: Slice[byte]): Slice[byte] =
+  var s = 0
+  while s < sl.len:
+    if not isSpaceByte(sl.at(s)):
+      break
+    s = s + 1
+  var e = sl.len
+  while e > s:
+    if not isSpaceByte(sl.at(e - 1)):
+      break
+    e = e - 1
+  if e <= s:
+    return sl.sub(0, 0)
+  return sl.sub(s, e - s)
+
+proc sliceEqStr(sl: Slice[byte], s: string): bool =
+  let sb = s.bytes()
+  if sl.len != sb.len:
+    return false
+  var i = 0
+  while i < sl.len:
+    if sl.at(i) != sb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceEqLitLower(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len != lb.len:
+    return false
+  var i = 0
+  while i < sl.len:
+    if lowerByte(sl.at(i)) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceStartsLit(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len < lb.len:
+    return false
+  var i = 0
+  while i < lb.len:
+    if sl.at(i) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceStartsLitLower(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len < lb.len:
+    return false
+  var i = 0
+  while i < lb.len:
+    if lowerByte(sl.at(i)) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceEndsLit(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len < lb.len:
+    return false
+  let base = sl.len - lb.len
+  var i = 0
+  while i < lb.len:
+    if sl.at(base + i) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceFindByte(sl: Slice[byte], ch: byte, start: int): int =
+  var i = start
+  while i < sl.len:
+    if sl.at(i) == ch:
+      return i
+    i = i + 1
+  return 0 - 1
+
+proc sliceLastByte(sl: Slice[byte], ch: byte): int =
+  var i = sl.len - 1
+  while i >= 0:
+    if sl.at(i) == ch:
+      return i
+    i = i - 1
+  return 0 - 1
+
+proc sliceToStr(a: Allocator, sl: Slice[byte]): !string {.propagate.} =
+  if sl.len == 0:
+    return ""
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc emptySliceOf(s: string): Slice[byte] =
+  let sb = s.bytes()
+  return sb.sub(0, 0)
+
+proc appendOwned(a: Allocator, base: string, suffix: string): !string {.propagate.} =
+  let r = concat(a, base, suffix)
+  base.destroy()
+  return r
+
+proc clamp01*(value: float32): float32 =
+  if value < float32(0.0):
+    return float32(0.0)
+  if value > float32(1.0):
+    return float32(1.0)
+  return value
+
+proc svgNodeAt*(doc: SvgDocument, idx: int): ptr SvgNode =
+  assert(idx >= 0 and idx < doc.nodes.len)
+  let sl = doc.nodes.asSlice()
+  return ptrOffset(sl.data, idx)
+
+proc destroySvgDocument*(doc: var SvgDocument): void =
+  doc.nodes.destroy()
+  doc.ids.destroy()
+  doc.warnings.destroy()
+  doc.dashData.destroy()
+  doc.name.destroy()
+  doc.rootIdx = 0 - 1
+
+# ---------------------------------------------------------------------------
+# Доступ к дереву
+# ---------------------------------------------------------------------------
+
+proc rootIndex*(doc: SvgDocument): int =
+  return doc.rootIdx
+
+proc childrenSlice*(doc: SvgDocument, idx: int): Slice[int] =
+  let n = svgNodeAt(doc, idx)
+  return n.children.asSlice()
+
+proc childCount*(doc: SvgDocument, idx: int): int =
+  let n = svgNodeAt(doc, idx)
+  return n.children.len
+
+proc childAt*(doc: SvgDocument, idx: int, k: int): int =
+  let n = svgNodeAt(doc, idx)
+  if k < 0 or k >= n.children.len:
+    return 0 - 1
+  return n.children.get(k)
+
+proc isEmptyNode*(doc: SvgDocument, idx: int): bool =
+  let n = svgNodeAt(doc, idx)
+  return n.children.len == 0 and isEmptyPath(n.path)
+
+proc collectTag(doc: SvgDocument, idx: int, tag: SvgTag, into: var Seq[int]): !void {.propagate.} =
+  let n = svgNodeAt(doc, idx)
+  var i = 0
+  while i < n.children.len:
+    let ci = n.children.get(i)
+    let cn = svgNodeAt(doc, ci)
+    if cn.tag == tag:
+      into.add(ci)
+    collectTag(doc, ci, tag, into)
+    i = i + 1
+
+proc ofTagNode*(doc: SvgDocument, idx: int, tag: SvgTag): !Seq[int] {.propagate.} =
+  var out = newSeq[int](doc.alloc, 0)
+  errdefer: out.destroy()
+  collectTag(doc, idx, tag, out)
+  return out
+
+proc ofTag*(doc: SvgDocument, tag: SvgTag): !Seq[int] {.propagate.} =
+  var out = newSeq[int](doc.alloc, 0)
+  errdefer: out.destroy()
+  if doc.rootIdx < 0:
+    return out
+  let root = svgNodeAt(doc, doc.rootIdx)
+  if root.tag == tag:
+    out.add(doc.rootIdx)
+  collectTag(doc, doc.rootIdx, tag, out)
+  return out
+
+proc ofId*(doc: SvgDocument, id: string): int =
+  if id.len == 0:
+    return 0 - 1
+  let opt = doc.ids.lookup(id)
+  if opt.has:
+    return opt.value
+  return 0 - 1
+
+proc tagNameOfTag(tag: SvgTag): string =
+  if tag == seSvg:
+    return "svg"
+  if tag == seG:
+    return "g"
+  if tag == sePath:
+    return "path"
+  if tag == seRect:
+    return "rect"
+  if tag == seCircle:
+    return "circle"
+  if tag == seEllipse:
+    return "ellipse"
+  if tag == seLine:
+    return "line"
+  if tag == sePolyline:
+    return "polyline"
+  if tag == sePolygon:
+    return "polygon"
+  if tag == seUse:
+    return "use"
+  return ""
+
+proc tagName*(doc: SvgDocument, idx: int): string =
+  let n = svgNodeAt(doc, idx)
+  return tagNameOfTag(n.tag)
+
+proc describeNode*(a: Allocator, doc: SvgDocument, idx: int): !string {.propagate.} =
+  let n = svgNodeAt(doc, idx)
+  var res = concat(a, tagNameOfTag(n.tag), "")
+  if n.id.len > 0:
+    res = appendOwned(a, res, "#")
+    res = appendOwned(a, res, n.id)
+  if not isEmptyPath(n.path):
+    let nv = formatIntLocal(a, n.path.verbs.len)
+    res = appendOwned(a, res, " (")
+    res = appendOwned(a, res, nv)
+    res = appendOwned(a, res, " команд)")
+    nv.destroy()
+  let nc = formatIntLocal(a, n.children.len)
+  res = appendOwned(a, res, ", детей ")
+  res = appendOwned(a, res, nc)
+  nc.destroy()
+  return res
+
+proc warningsSlice*(doc: SvgDocument): Slice[string] =
+  return doc.warnings.asSlice()
+
+proc warningCount*(doc: SvgDocument): int =
+  return doc.warnings.len
+
+proc warningAt*(doc: SvgDocument, k: int): string =
+  return doc.warnings.get(k)
+
+proc nodeCount*(doc: SvgDocument): int =
+  return doc.nodes.len
+
+proc dashSlice*(doc: SvgDocument, idx: int): Slice[float32] =
+  let n = svgNodeAt(doc, idx)
+  let ds = doc.dashData.asSlice()
+  if n.dashCount <= 0:
+    return ds.sub(0, 0)
+  return ds.sub(n.dashStart, n.dashCount)
+
+# ---------------------------------------------------------------------------
+# Разбор цвета/чисел с мягкой обработкой (для стилей и градиентов)
+# ---------------------------------------------------------------------------
+
+proc tryParseColorSlice(a: Allocator, sl: Slice[byte], out: var array[4, float32]): bool =
+  let res = parseColorSlice(a, sl) catch:
+    error.Invalid => return false
+    else => return false
+  out = res
+  return true
+
+proc tryParsePaintSlice(a: Allocator, sl: Slice[byte], current: array[4, float32], out: var SvgPaint): bool =
+  let res = parsePaintSliceWith(a, sl, current) catch:
+    error.Invalid => return false
+    else => return false
+  out = res
+  return true
+
+proc tryParseLengthValueSlice(sl: Slice[byte], percentOf: float32, out: var float32): bool =
+  let res = parseLengthValueSlice(sl, percentOf) catch:
+    error.Invalid => return false
+    error.Bounds => return false
+    else => return false
+  out = res
+  return true
+
+proc tryParseLengthValueStr(text: string, percentOf: float32, out: var float32): bool =
+  let res = parseLengthValue(text, percentOf) catch:
+    error.Invalid => return false
+    error.Bounds => return false
+    else => return false
+  out = res
+  return true
+
+proc tryParseNumberSlice(sl: Slice[byte], out: var float32): bool =
+  let res = parseNumberSlice(sl) catch:
+    error.Invalid => return false
+    error.Bounds => return false
+    else => return false
+  out = res
+  return true
+
+proc tryParseNumberStr(text: string, out: var float32): bool =
+  let res = parseNumber(text) catch:
+    error.Invalid => return false
+    error.Bounds => return false
+    else => return false
+  out = res
+  return true
+
+proc tryParseOptionalNumberStr(text: string, fallback: float32, out: var float32): bool =
+  let res = parseOptionalNumber(text, fallback) catch:
+    error.Invalid => return false
+    error.Bounds => return false
+    else => return false
+  out = res
+  return true
+
+# ---------------------------------------------------------------------------
+# Стиль
+# ---------------------------------------------------------------------------
+
+proc defaultStyle(a: Allocator): Style =
+  let fill = solidPaint(a, float32(0.0), float32(0.0), float32(0.0), float32(1.0))
+  let stroke = transparentPaint(a)
+  let col: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+  return Style(fill: fill, strokePaint: stroke, strokeWidth: float32(1.0),
+               miterLimit: float32(4.0), join: 0, cap: 0, dashStart: 0,
+               dashCount: 0, dashOffset: float32(0.0), fillRule: false,
+               color: col, visible: true, fillRef: "".bytes(),
+               strokeRef: "".bytes())
+
+proc styleProperties(a: Allocator, xmlDoc: XmlDocument, idx: int): !Seq[Prop] {.propagate.} =
+  var out = newSeq[Prop](a, 0)
+  errdefer: out.destroy()
+  let styleText = xmlAttribute(xmlDoc, idx, "style")
+  let sb = styleText.bytes()
+  if sb.len > 0:
+    var itemStart = 0
+    var i = 0
+    while i <= sb.len:
+      let atEnd = i == sb.len
+      var isSemi = false
+      if not atEnd:
+        if sb.at(i) == ';':
+          isSemi = true
+      if atEnd or isSemi:
+        let item = sliceTrim(sb.sub(itemStart, i - itemStart))
+        if item.len > 0:
+          let colon = sliceFindByte(item, ':', 0)
+          if colon > 0:
+            let nm = sliceTrim(item.sub(0, colon))
+            let val = sliceTrim(item.sub(colon + 1, item.len - colon - 1))
+            out.add(Prop(name: nm, value: val))
+        itemStart = i + 1
+      i = i + 1
+  let ac = xmlAttrCount(xmlDoc, idx)
+  var k = 0
+  while k < ac:
+    let an = xmlAttrName(xmlDoc, idx, k)
+    if not equal(an, "style"):
+      let av = xmlAttrValue(xmlDoc, idx, k)
+      let anb = an.bytes()
+      let avb = av.bytes()
+      out.add(Prop(name: anb, value: avb))
+    k = k + 1
+  return out
+
+proc styleValue(props: Seq[Prop], name: string): Slice[byte] =
+  var i = 0
+  while i < props.len:
+    let p = props.get(i)
+    if sliceEqStr(p.name, name):
+      return p.value
+    i = i + 1
+  let nb = name.bytes()
+  return nb.sub(0, 0)
+
+proc parseDashArray(a: Allocator, sl: Slice[byte], scale: float32): !Seq[float32] {.propagate.} =
+  var out = newSeq[float32](a, 0)
+  errdefer: out.destroy()
+  let token = sliceTrim(sl)
+  if token.len == 0 or sliceEqLitLower(token, "none"):
+    return out
+  var values = parseNumberListSlice(a, token)
+  defer: values.destroy()
+  if values.len == 0:
+    return out
+  var cleaned = newSeq[float32](a, 0)
+  defer: cleaned.destroy()
+  var total = float32(0.0)
+  var i = 0
+  while i < values.len:
+    let v = values.get(i)
+    let scaled = f32Abs(v) * scale
+    if scaled > float32(0.0):
+      cleaned.add(scaled)
+      total = total + scaled
+    i = i + 1
+  if cleaned.len == 0 or total <= float32(0.0):
+    return out
+  i = 0
+  while i < cleaned.len:
+    let v = cleaned.get(i)
+    out.add(v)
+    i = i + 1
+  if cleaned.len % 2 == 1:
+    i = 0
+    while i < cleaned.len:
+      let v = cleaned.get(i)
+      out.add(v)
+      i = i + 1
+  return out
+
+proc tryParseDashArray(a: Allocator, sl: Slice[byte], scale: float32, out: var Seq[float32]): bool =
+  let res = parseDashArray(a, sl, scale) catch:
+    error.Invalid => return false
+    error.Bounds => return false
+    else => return false
+  out.destroy()
+  out = res
+  return true
+
+proc resolveStyle(b: var Builder, parent: Style, xmlIdx: int, scale: float32): !Style {.propagate.} =
+  var result = parent
+  let alloc = b.doc.alloc
+  let props = styleProperties(alloc, b.xml, xmlIdx)
+  defer: props.destroy()
+  var v = styleValue(props, "color")
+  if v.len > 0:
+    var c: array[4, float32] = result.color
+    if tryParseColorSlice(alloc, v, c):
+      result.color = c
+    else:
+      b.doc.warnings.add("цвет не разобран")
+  v = styleValue(props, "fill")
+  if v.len > 0:
+    if sliceStartsLitLower(v, "url("):
+      result.fill = transparentPaint(alloc)
+      result.fillRef = v
+    else:
+      var p = transparentPaint(alloc)
+      if tryParsePaintSlice(alloc, v, result.color, p):
+        result.fill = p
+        result.fillRef = emptySliceOf("")
+      else:
+        b.doc.warnings.add("заливка не разобрана")
+  v = styleValue(props, "stroke")
+  if v.len > 0:
+    if sliceStartsLitLower(v, "url("):
+      result.strokePaint = transparentPaint(alloc)
+      result.strokeRef = v
+    else:
+      var p = transparentPaint(alloc)
+      if tryParsePaintSlice(alloc, v, result.color, p):
+        result.strokePaint = p
+        result.strokeRef = emptySliceOf("")
+      else:
+        b.doc.warnings.add("обводка не разобрана")
+  v = styleValue(props, "stroke-width")
+  if v.len > 0:
+    var sw = float32(0.0)
+    if tryParseLengthValueSlice(v, scale, sw):
+      result.strokeWidth = f32Max(sw, float32(0.0))
+    else:
+      b.doc.warnings.add("stroke-width не разобран")
+  v = styleValue(props, "miterlimit")
+  if v.len > 0:
+    var ml = float32(0.0)
+    if tryParseNumberSlice(v, ml):
+      result.miterLimit = f32Max(ml, float32(0.0))
+  v = styleValue(props, "stroke-linejoin")
+  if v.len > 0:
+    if sliceEqLitLower(v, "miter") or sliceEqLitLower(v, "miter-clip") or sliceEqLitLower(v, "arcs"):
+      result.join = 0
+    elif sliceEqLitLower(v, "round"):
+      result.join = 1
+    elif sliceEqLitLower(v, "bevel"):
+      result.join = 2
+  v = styleValue(props, "stroke-linecap")
+  if v.len > 0:
+    if sliceEqLitLower(v, "butt"):
+      result.cap = 0
+    elif sliceEqLitLower(v, "round"):
+      result.cap = 1
+    elif sliceEqLitLower(v, "square"):
+      result.cap = 2
+  v = styleValue(props, "stroke-dasharray")
+  if v.len > 0:
+    var values = newSeq[float32](alloc, 0)
+    if tryParseDashArray(alloc, v, scale, values):
+      let start = b.doc.dashData.len
+      var i = 0
+      while i < values.len:
+        let fv = values.get(i)
+        b.doc.dashData.add(fv)
+        i = i + 1
+      result.dashStart = start
+      result.dashCount = values.len
+    else:
+      b.doc.warnings.add("stroke-dasharray не разобран")
+    values.destroy()
+  v = styleValue(props, "stroke-dashoffset")
+  if v.len > 0:
+    var off = float32(0.0)
+    if tryParseLengthValueSlice(v, scale, off):
+      result.dashOffset = off
+  v = styleValue(props, "fill-rule")
+  if v.len > 0:
+    if sliceEqLitLower(v, "evenodd"):
+      result.fillRule = true
+    elif sliceEqLitLower(v, "nonzero"):
+      result.fillRule = false
+  v = styleValue(props, "display")
+  if v.len > 0:
+    if sliceEqLitLower(v, "none"):
+      result.visible = false
+  v = styleValue(props, "visibility")
+  if v.len > 0:
+    if sliceEqLitLower(v, "hidden") or sliceEqLitLower(v, "collapse"):
+      result.visible = false
+    elif sliceEqLitLower(v, "visible"):
+      result.visible = true
+  return result
+
+# ---------------------------------------------------------------------------
+# Геометрия элемента
+# ---------------------------------------------------------------------------
+
+proc pathFromElement(b: var Builder, xmlIdx: int, scale: float32): !SvgPath {.propagate.} =
+  let a = b.doc.alloc
+  let name = xmlNodeName(b.xml, xmlIdx)
+  if equal(name, "path"):
+    return parsePathData(a, xmlAttribute(b.xml, xmlIdx, "d"))
+  if equal(name, "rect"):
+    let x = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "x"), float32(0.0))
+    let y = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "y"), float32(0.0))
+    let w = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "width"), float32(0.0))
+    let h = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "height"), float32(0.0))
+    var rx = xmlAttribute(b.xml, xmlIdx, "rx")
+    var ry = xmlAttribute(b.xml, xmlIdx, "ry")
+    if rx.len == 0 and ry.len > 0:
+      rx = ry
+    if ry.len == 0 and rx.len > 0:
+      ry = rx
+    let rxx = parseOptionalNumber(rx, float32(0.0))
+    let ryy = parseOptionalNumber(ry, float32(0.0))
+    return rectPath(a, x, y, w, h, rxx, ryy)
+  if equal(name, "circle"):
+    let cx = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "cx"), float32(0.0))
+    let cy = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "cy"), float32(0.0))
+    let r = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "r"), float32(0.0))
+    return circlePath(a, cx, cy, r)
+  if equal(name, "ellipse"):
+    let cx = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "cx"), float32(0.0))
+    let cy = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "cy"), float32(0.0))
+    let rx = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "rx"), float32(0.0))
+    let ry = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "ry"), float32(0.0))
+    return ellipsePath(a, cx, cy, rx, ry)
+  if equal(name, "line"):
+    let x1 = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "x1"), float32(0.0))
+    let y1 = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "y1"), float32(0.0))
+    let x2 = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "x2"), float32(0.0))
+    let y2 = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "y2"), float32(0.0))
+    return linePath(a, x1, y1, x2, y2)
+  if equal(name, "polyline"):
+    let pts = parseNumberList(a, xmlAttribute(b.xml, xmlIdx, "points"))
+    let res = polylinePath(a, pts.asSlice(), false)
+    pts.destroy()
+    return res
+  if equal(name, "polygon"):
+    let pts = parseNumberList(a, xmlAttribute(b.xml, xmlIdx, "points"))
+    let res = polygonPath(a, pts.asSlice())
+    pts.destroy()
+    return res
+  return newSvgPath(a)
+
+proc tagOfName(name: string): SvgTag =
+  if equal(name, "svg"):
+    return seSvg
+  if equal(name, "g"):
+    return seG
+  if equal(name, "path"):
+    return sePath
+  if equal(name, "rect"):
+    return seRect
+  if equal(name, "circle"):
+    return seCircle
+  if equal(name, "ellipse"):
+    return seEllipse
+  if equal(name, "line"):
+    return seLine
+  if equal(name, "polyline"):
+    return sePolyline
+  if equal(name, "polygon"):
+    return sePolygon
+  return seUse
+
+proc isDrawnName(name: string): bool =
+  return equal(name, "svg") or equal(name, "g") or equal(name, "path") or equal(name, "rect") or equal(name, "circle") or equal(name, "ellipse") or equal(name, "line") or equal(name, "polyline") or equal(name, "polygon") or equal(name, "use")
+
+proc isServiceName(name: string): bool =
+  return equal(name, "defs") or equal(name, "symbol") or equal(name, "clipPath") or equal(name, "linearGradient") or equal(name, "radialGradient") or equal(name, "stop") or equal(name, "style") or equal(name, "title") or equal(name, "desc") or equal(name, "metadata") or equal(name, "marker") or equal(name, "pattern")
+
+proc addUnsupportedWarning(b: var Builder, name: string): !void {.propagate.} =
+  let a = b.doc.alloc
+  if equal(name, "text") or equal(name, "tspan") or equal(name, "textPath"):
+    b.doc.warnings.add("текст не рисуется: раскладка и метрики остались вне объёма")
+    return
+  if equal(name, "image"):
+    b.doc.warnings.add("встроенная картинка не рисуется")
+    return
+  if equal(name, "filter"):
+    b.doc.warnings.add("фильтры не рисуются: фигура без фильтра")
+    return
+  if equal(name, "mask"):
+    b.doc.warnings.add("маски не поддерживаются: фигура без маски")
+    return
+  if equal(name, "marker"):
+    b.doc.warnings.add("маркеры не рисуются")
+    return
+  if equal(name, "pattern"):
+    b.doc.warnings.add("заливка узором не поддерживается: фигура без заливки")
+    return
+  if equal(name, "foreignObject"):
+    b.doc.warnings.add("чужое содержимое не рисуется")
+    return
+  let w1 = concat(a, "элемент <", name)
+  let w2 = concat(a, w1, "> не поддержан")
+  w1.destroy()
+  b.doc.warnings.add(w2)
+
+proc addWarningValue(b: var Builder, left: string, value: string, right: string): !void {.propagate.} =
+  let a = b.doc.alloc
+  let t1 = concat(a, left, value)
+  let t2 = concat(a, t1, right)
+  t1.destroy()
+  b.doc.warnings.add(t2)
+
+proc urlTargetOfSlice(input: Slice[byte]): Slice[byte] =
+  var sl = sliceTrim(input)
+  if sl.len == 0:
+    return sl
+  if sliceStartsLitLower(sl, "url("):
+    let openIdx = sliceFindByte(sl, '(', 0)
+    if openIdx < 0:
+      return sl.sub(0, 0)
+    let closeIdx = sliceFindByte(sl, ')', openIdx + 1)
+    if closeIdx < 0:
+      return sl.sub(0, 0)
+    sl = sliceTrim(sl.sub(openIdx + 1, closeIdx - openIdx - 1))
+  if sl.len > 0:
+    let b0 = sl.at(0)
+    if b0 == byte(34) or b0 == byte(39):
+      sl = sl.sub(1, sl.len - 1)
+  if sl.len > 0:
+    let bl = sl.at(sl.len - 1)
+    if bl == byte(34) or bl == byte(39):
+      sl = sl.sub(0, sl.len - 1)
+  var isHash = false
+  if sl.len > 0:
+    if sl.at(0) == '#':
+      isHash = true
+  if isHash:
+    sl = sl.sub(1, sl.len - 1)
+  var sp = 0 - 1
+  var i = 0
+  while i < sl.len:
+    let ch = sl.at(i)
+    if ch == ' ' or ch == '\t':
+      sp = i
+      break
+    i = i + 1
+  if sp > 0:
+    sl = sl.sub(0, sp)
+  return sl
+
+proc copyPathChain(a: Allocator, src: Seq[SvgPath]): !Seq[SvgPath] {.propagate.} =
+  var out = newSeq[SvgPath](a, src.len)
+  errdefer: out.destroy()
+  var i = 0
+  while i < src.len:
+    let p = src.get(i)
+    let cp = copyPath(a, p)
+    out.set(i, cp)
+    i = i + 1
+  return out
+
+# ---------------------------------------------------------------------------
+# Сборка дерева
+# ---------------------------------------------------------------------------
+
+proc registerXmlIds(b: var Builder, xmlIdx: int): !void {.propagate.} =
+  let id = xmlAttribute(b.xml, xmlIdx, "id")
+  if id.len > 0 and not b.byId.hasKey(id):
+    let key = sliceToStr(b.doc.alloc, id.bytes())
+    b.byId.put(key, xmlIdx)
+  let els = elements(b.doc.alloc, b.xml, xmlIdx)
+  var i = 0
+  while i < els.len:
+    let ci = els.get(i)
+    registerXmlIds(b, ci)
+    i = i + 1
+  els.destroy()
+
+proc buildNode(b: var Builder, xmlIdx: int, parentStyle: Style,
+               parentWorld: SvgAffine, parentOpacity: float32,
+               parentClip: Seq[SvgPath], unitScale: float32,
+               skipSelf: bool): !int {.propagate.} =
+  let a = b.doc.alloc
+  if b.doc.nodeCounter >= MaxNodes:
+    fail[void](error.Invalid, "SVG: документ больше MaxNodes узлов")
+  if xmlNodeKindOf(b.xml, xmlIdx) != xnElement:
+    return 0 - 1
+  let elName = xmlNodeName(b.xml, xmlIdx)
+
+  if equal(elName, "use"):
+    let href = xmlAttribute(b.xml, xmlIdx, "href")
+    let xlinkHref = xmlAttribute(b.xml, xmlIdx, "xlink:href")
+    var targetSl = urlTargetOfSlice(href.bytes())
+    if targetSl.len == 0:
+      targetSl = urlTargetOfSlice(xlinkHref.bytes())
+    if targetSl.len == 0:
+      b.doc.warnings.add("use без ссылки пропущен")
+      return 0 - 1
+    let target = sliceToStr(a, targetSl)
+    var inStack = false
+    var sk = 0
+    while sk < b.useStack.len:
+      if equal(b.useStack.get(sk), target):
+        inStack = true
+        break
+      sk = sk + 1
+    if inStack:
+      target.destroy()
+      fail[void](error.Invalid, "SVG: циклическая ссылка use")
+    if b.useDepth >= MaxUseDepth:
+      target.destroy()
+      fail[void](error.Invalid, "SVG: вложенность use больше MaxUseDepth")
+    let opt = b.byId.lookup(target)
+    if not opt.has:
+      let w1 = concat(a, "use ссылается на отсутствующий #", target)
+      b.doc.warnings.add(w1)
+      target.destroy()
+      return 0 - 1
+    let targetIdx = opt.value
+    let x = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "x"), float32(0.0))
+    let y = parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "y"), float32(0.0))
+    let shift = translate(x, y)
+    let local = parseTransform(xmlAttribute(b.xml, xmlIdx, "transform"))
+    let world = mul(mul(parentWorld, local), shift)
+    let op = clamp01(parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "opacity"), float32(1.0)))
+    let opacity = parentOpacity * op
+    let useStyle = resolveStyle(b, parentStyle, xmlIdx, unitScale)
+    b.useStack.add(target)
+    b.useDepth = b.useDepth + 1
+    let res = buildNode(b, targetIdx, useStyle, world, opacity, parentClip, unitScale, false)
+    b.useDepth = b.useDepth - 1
+    let topIdx = b.useStack.len - 1
+    var top = b.useStack.get(topIdx)
+    top.destroy()
+    b.useStack.len = topIdx
+    return res
+
+  if not isDrawnName(elName):
+    if isServiceName(elName):
+      return 0 - 1
+    addUnsupportedWarning(b, elName)
+    return 0 - 1
+
+  let style = resolveStyle(b, parentStyle, xmlIdx, unitScale)
+  if not style.visible:
+    return 0 - 1
+
+  let tag = tagOfName(elName)
+  let rawId = xmlAttribute(b.xml, xmlIdx, "id")
+  var idOwned = ""
+  if rawId.len > 0:
+    idOwned = concat(a, rawId, "")
+
+  let localRaw = parseTransform(xmlAttribute(b.xml, xmlIdx, "transform"))
+  var local = localRaw
+  if skipSelf:
+    local = identity()
+  let worldTransform = mul(parentWorld, local)
+  var opacity = clamp01(parseOptionalNumber(xmlAttribute(b.xml, xmlIdx, "opacity"), float32(1.0)))
+  if skipSelf:
+    opacity = float32(1.0)
+  let worldOpacity = parentOpacity * opacity
+
+  var path = newSvgPath(a)
+  if equal(elName, "path") or equal(elName, "rect") or equal(elName, "circle") or equal(elName, "ellipse") or equal(elName, "line") or equal(elName, "polyline") or equal(elName, "polygon"):
+    destroyPath(path)
+    path = pathFromElement(b, xmlIdx, unitScale)
+
+  var chain = copyPathChain(a, parentClip)
+  var clipPath = newSvgPath(a)
+  var hasClip = false
+  let clipRefSl = urlTargetOfSlice(xmlAttribute(b.xml, xmlIdx, "clip-path").bytes())
+  if clipRefSl.len > 0:
+    let clipKey = sliceToStr(a, clipRefSl)
+    let copt = b.byId.lookup(clipKey)
+    if not copt.has:
+      let w1 = concat(a, "clip-path ссылается на отсутствующий #", clipKey)
+      b.doc.warnings.add(w1)
+    else:
+      let clipXmlIdx = copt.value
+      let clipName = xmlNodeName(b.xml, clipXmlIdx)
+      if not equal(clipName, "clipPath"):
+        let w1 = concat(a, "clip-path ссылается на <", clipName)
+        let w2 = concat(a, w1, ">, а не на clipPath")
+        w1.destroy()
+        b.doc.warnings.add(w2)
+      else:
+        let clipEls = elements(a, b.xml, clipXmlIdx)
+        var ck = 0
+        while ck < clipEls.len:
+          let childXml = clipEls.get(ck)
+          let childName = xmlNodeName(b.xml, childXml)
+          if isDrawnName(childName) and not equal(childName, "use"):
+            var childPath = pathFromElement(b, childXml, unitScale)
+            if not isEmptyPath(childPath):
+              let ct = parseTransform(xmlAttribute(b.xml, childXml, "transform"))
+              var transformed = transformPath(a, childPath, ct)
+              destroyPath(childPath)
+              addPath(clipPath, transformed)
+              destroyPath(transformed)
+            else:
+              destroyPath(childPath)
+          ck = ck + 1
+        clipEls.destroy()
+        let clipTransform = parseTransform(xmlAttribute(b.xml, clipXmlIdx, "transform"))
+        if not isEmptyPath(clipPath):
+          if isIdentityAffine(clipTransform):
+            hasClip = true
+            let cp = copyPath(a, clipPath)
+            chain.add(cp)
+          else:
+            let resolved = transformPath(a, clipPath, clipTransform)
+            destroyPath(clipPath)
+            clipPath = resolved
+            hasClip = true
+            let cp = copyPath(a, clipPath)
+            chain.add(cp)
+        else:
+          destroyPath(clipPath)
+          clipPath = newSvgPath(a)
+    clipKey.destroy()
+
+  var children = newSeq[int](a, 0)
+  let node = SvgNode(tag: tag, id: idOwned, path: path,
+                     fill: style.fill, strokePaint: style.strokePaint,
+                     fillRule: style.fillRule, strokeWidth: style.strokeWidth,
+                     miterLimit: style.miterLimit, join: style.join,
+                     cap: style.cap, dashStart: style.dashStart,
+                     dashCount: style.dashCount,
+                     dashOffset: style.dashOffset,
+                     localTransform: local, worldTransform: worldTransform,
+                     opacity: opacity, worldOpacity: worldOpacity,
+                     clip: clipPath, hasClip: hasClip, clipChain: chain,
+                     children: children, xmlFillRef: style.fillRef,
+                     xmlStrokeRef: style.strokeRef)
+  b.doc.nodes.add(node)
+  let idx = b.doc.nodes.len - 1
+  b.doc.nodeCounter = b.doc.nodeCounter + 1
+
+  if equal(elName, "svg") or equal(elName, "g"):
+    let els = elements(a, b.xml, xmlIdx)
+    var k = 0
+    while k < els.len:
+      let childXml = els.get(k)
+      let childIdx = buildNode(b, childXml, style, worldTransform,
+                               worldOpacity, chain, unitScale, false)
+      if childIdx >= 0:
+        let np = svgNodeAt(b.doc, idx)
+        np.children.add(childIdx)
+      k = k + 1
+    els.destroy()
+  elif equal(elName, "path") or equal(elName, "rect") or equal(elName, "circle") or equal(elName, "ellipse") or equal(elName, "line") or equal(elName, "polyline") or equal(elName, "polygon"):
+    let kids = elements(a, b.xml, xmlIdx)
+    if kids.len > 0:
+      let nm = xmlNodeName(b.xml, xmlIdx)
+      let w1 = concat(a, "у <", nm)
+      let w2 = concat(a, w1, "> есть вложенные элементы — они проигнорированы")
+      w1.destroy()
+      b.doc.warnings.add(w2)
+    kids.destroy()
+  return idx
+
+# ---------------------------------------------------------------------------
+# Градиенты (второй проход)
+# ---------------------------------------------------------------------------
+
+proc parseOffsetText(text: string, out: var float32): bool =
+  let sl = sliceTrim(text.bytes())
+  if sl.len == 0:
+    out = float32(0.0)
+    return true
+  if sl.at(sl.len - 1) == '%':
+    var v = float32(0.0)
+    if tryParseNumberSlice(sl.sub(0, sl.len - 1), v):
+      out = clamp01(v / float32(100.0))
+      return true
+    return false
+  var v = float32(0.0)
+  if tryParseNumberStr(text, v):
+    out = clamp01(v)
+    return true
+  return false
+
+proc spreadOf(text: string): SvgSpread =
+  let sl = sliceTrim(text.bytes())
+  if sliceEqLitLower(sl, "repeat"):
+    return ssRepeat
+  if sliceEqLitLower(sl, "reflect"):
+    return ssReflect
+  return ssPad
+
+proc gradientStops(b: var Builder, xmlIdx: int, depth: int): !Seq[SvgStop] {.propagate.} =
+  let a = b.doc.alloc
+  var result = newSeq[SvgStop](a, 0)
+  if depth > 8:
+    return result
+  let href = xmlAttribute(b.xml, xmlIdx, "href")
+  var inhSl = urlTargetOfSlice(href.bytes())
+  if inhSl.len == 0:
+    inhSl = urlTargetOfSlice(xmlAttribute(b.xml, xmlIdx, "xlink:href").bytes())
+  if inhSl.len > 0:
+    let key = sliceToStr(a, inhSl)
+    let opt = b.byId.lookup(key)
+    key.destroy()
+    if opt.has:
+      let pname = xmlNodeName(b.xml, opt.value)
+      if equal(pname, "linearGradient") or equal(pname, "radialGradient"):
+        let inherited = gradientStops(b, opt.value, depth + 1)
+        if inherited.len > 0:
+          result.destroy()
+          result = inherited
+        else:
+          inherited.destroy()
+
+  var own = newSeq[SvgStop](a, 0)
+  let els = elements(a, b.xml, xmlIdx)
+  var i = 0
+  while i < els.len:
+    let childIdx = els.get(i)
+    if equal(xmlNodeName(b.xml, childIdx), "stop"):
+      var offset = float32(0.0)
+      let offsetText = xmlAttribute(b.xml, childIdx, "offset")
+      if offsetText.len > 0:
+        if not parseOffsetText(offsetText, offset):
+          b.doc.warnings.add("offset точки градиента не разобран")
+          offset = float32(0.0)
+      offset = clamp01(offset)
+      var col: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+      let stopColor = xmlAttribute(b.xml, childIdx, "stop-color")
+      if stopColor.len > 0:
+        if not tryParseColorSlice(a, stopColor.bytes(), col):
+          b.doc.warnings.add("stop-color не разобран")
+      let stopOpacity = xmlAttribute(b.xml, childIdx, "stop-opacity")
+      if stopOpacity.len > 0:
+        var so = float32(0.0)
+        if tryParseNumberStr(stopOpacity, so):
+          col[3] = clamp01(col[3] * so)
+      let st = xmlAttribute(b.xml, childIdx, "style")
+      if st.len > 0:
+        let props = styleProperties(a, b.xml, childIdx)
+        let scv = styleValue(props, "stop-color")
+        if scv.len > 0:
+          var c2: array[4, float32] = col
+          if tryParseColorSlice(a, scv, c2):
+            col = c2
+        let sov = styleValue(props, "stop-opacity")
+        if sov.len > 0:
+          var so2 = float32(0.0)
+          if tryParseNumberSlice(sov, so2):
+            col[3] = clamp01(col[3] * so2)
+        props.destroy()
+      own.add(SvgStop(offset: offset, color: col))
+    i = i + 1
+  els.destroy()
+  if own.len > 0:
+    result.destroy()
+    result = own
+  else:
+    own.destroy()
+  return result
+
+proc gradientCoord(text: string, fallback: float32, extent: float32, origin: float32, userSpace: bool): float32 =
+  let sl = sliceTrim(text.bytes())
+  if sl.len == 0:
+    return fallback
+  if sl.at(sl.len - 1) == '%':
+    var v = float32(0.0)
+    if not tryParseNumberSlice(sl.sub(0, sl.len - 1), v):
+      return fallback
+    let frac = v / float32(100.0)
+    if userSpace:
+      return frac * extent
+    return origin + frac * extent
+  var value = float32(0.0)
+  if not tryParseNumberStr(text, value):
+    return fallback
+  if userSpace:
+    return value
+  return origin + value * extent
+
+proc resolveGradient(b: var Builder, xmlIdx: int, bounds: SvgRect): !SvgPaint {.propagate.} =
+  let a = b.doc.alloc
+  var paint = transparentPaint(a)
+  let stops = gradientStops(b, xmlIdx, 0)
+  if stops.len == 0:
+    b.doc.warnings.add("градиент без точек")
+    stops.destroy()
+    return paint
+  let userSpace = equal(xmlAttribute(b.xml, xmlIdx, "gradientUnits"), "userSpaceOnUse")
+  let linear = equal(xmlNodeName(b.xml, xmlIdx), "linearGradient")
+  var w = float32(1.0)
+  var h = float32(1.0)
+  if not isEmptyRect(bounds):
+    w = bounds.w
+    h = bounds.h
+  if linear:
+    paint.kind = spLinear
+    paint.x1 = gradientCoord(xmlAttribute(b.xml, xmlIdx, "x1"), float32(0.0), w, bounds.x, userSpace)
+    paint.y1 = gradientCoord(xmlAttribute(b.xml, xmlIdx, "y1"), float32(0.0), h, bounds.y, userSpace)
+    paint.x2 = gradientCoord(xmlAttribute(b.xml, xmlIdx, "x2"), float32(1.0), w, bounds.x, userSpace)
+    paint.y2 = gradientCoord(xmlAttribute(b.xml, xmlIdx, "y2"), float32(0.0), h, bounds.y, userSpace)
+  else:
+    paint.kind = spRadial
+    let cx = gradientCoord(xmlAttribute(b.xml, xmlIdx, "cx"), float32(0.5), w, bounds.x, userSpace)
+    let cy = gradientCoord(xmlAttribute(b.xml, xmlIdx, "cy"), float32(0.5), h, bounds.y, userSpace)
+    let diagonal = sqrt32((w * w + h * h) * float32(0.5))
+    let r = gradientCoord(xmlAttribute(b.xml, xmlIdx, "r"), float32(0.5), diagonal, float32(0.0), userSpace)
+    paint.cx = cx
+    paint.cy = cy
+    paint.r = f32Max(r, float32(1e-4))
+    let fxText = xmlAttribute(b.xml, xmlIdx, "fx")
+    let fyText = xmlAttribute(b.xml, xmlIdx, "fy")
+    if fxText.len > 0 or fyText.len > 0:
+      paint.fx = gradientCoord(fxText, cx, w, bounds.x, userSpace)
+      paint.fy = gradientCoord(fyText, cy, h, bounds.y, userSpace)
+      paint.hasFocus = f32Abs(paint.fx - cx) > float32(1e-4) or f32Abs(paint.fy - cy) > float32(1e-4)
+    else:
+      paint.fx = cx
+      paint.fy = cy
+  paint.spread = spreadOf(xmlAttribute(b.xml, xmlIdx, "spreadMethod"))
+  paint.stops = stops
+  let gt = parseTransform(xmlAttribute(b.xml, xmlIdx, "gradientTransform"))
+  if not isIdentityAffine(gt):
+    if paint.kind == spLinear:
+      let p1 = applyXY(gt, paint.x1, paint.y1)
+      let p2 = applyXY(gt, paint.x2, paint.y2)
+      paint.x1 = p1.x
+      paint.y1 = p1.y
+      paint.x2 = p2.x
+      paint.y2 = p2.y
+    else:
+      let center = applyXY(gt, paint.cx, paint.cy)
+      let edge = applyXY(gt, paint.cx + paint.r, paint.cy)
+      paint.cx = center.x
+      paint.cy = center.y
+      paint.r = f32Max(f32Abs(edge.x - center.x), float32(1e-4))
+      let focus = applyXY(gt, paint.fx, paint.fy)
+      paint.fx = focus.x
+      paint.fy = focus.y
+  return paint
+
+proc resolvePaints(b: var Builder, nodeIdx: int): !void {.propagate.} =
+  let a = b.doc.alloc
+  let np = svgNodeAt(b.doc, nodeIdx)
+  if not isEmptyPath(np.path):
+    let bounds = pathBounds(np.path)
+    let fillRef = urlTargetOfSlice(np.xmlFillRef)
+    if fillRef.len > 0:
+      let key = sliceToStr(a, fillRef)
+      let opt = b.byId.lookup(key)
+      if not opt.has:
+        let w1 = concat(a, "fill ссылается на отсутствующий #", key)
+        b.doc.warnings.add(w1)
+        svgNodeAt(b.doc, nodeIdx).fill = transparentPaint(a)
+      else:
+        let gIdx = opt.value
+        let gname = xmlNodeName(b.xml, gIdx)
+        if not equal(gname, "linearGradient") and not equal(gname, "radialGradient"):
+          let w1 = concat(a, "fill ссылается на <", gname)
+          let w2 = concat(a, w1, ">, а не на градиент")
+          w1.destroy()
+          b.doc.warnings.add(w2)
+          svgNodeAt(b.doc, nodeIdx).fill = transparentPaint(a)
+        else:
+          let gp = resolveGradient(b, gIdx, bounds)
+          svgNodeAt(b.doc, nodeIdx).fill = gp
+      key.destroy()
+    let strokeRef = urlTargetOfSlice(np.xmlStrokeRef)
+    if strokeRef.len > 0:
+      let key = sliceToStr(a, strokeRef)
+      let opt = b.byId.lookup(key)
+      if not opt.has:
+        let w1 = concat(a, "stroke ссылается на отсутствующий #", key)
+        b.doc.warnings.add(w1)
+        svgNodeAt(b.doc, nodeIdx).strokePaint = transparentPaint(a)
+      else:
+        let gIdx = opt.value
+        let gname = xmlNodeName(b.xml, gIdx)
+        if not equal(gname, "linearGradient") and not equal(gname, "radialGradient"):
+          svgNodeAt(b.doc, nodeIdx).strokePaint = transparentPaint(a)
+        else:
+          let gp = resolveGradient(b, gIdx, bounds)
+          svgNodeAt(b.doc, nodeIdx).strokePaint = gp
+      key.destroy()
+  let kids = svgNodeAt(b.doc, nodeIdx).children
+  var i = 0
+  while i < kids.len:
+    let ci = kids.get(i)
+    resolvePaints(b, ci)
+    i = i + 1
+
+proc collectIds(b: var Builder, nodeIdx: int): !void {.propagate.} =
+  let n = svgNodeAt(b.doc, nodeIdx)
+  if n.id.len > 0 and not b.doc.ids.hasKey(n.id):
+    let key = concat(b.doc.alloc, n.id, "")
+    b.doc.ids.put(key, nodeIdx)
+  let kids = n.children
+  var i = 0
+  while i < kids.len:
+    let ci = kids.get(i)
+    collectIds(b, ci)
+    i = i + 1
+
+# ---------------------------------------------------------------------------
+# Точка входа
+# ---------------------------------------------------------------------------
+
+proc parseSvgDocument*(a: Allocator, source: string, name: string): !SvgDocument {.propagate.} =
+  var xml = parseXml(a, source)
+  defer: destroyXmlDocument(xml)
+  var nodes = newSeq[SvgNode](a, 0)
+  var warnings = newSeq[string](a, 0)
+  var dashData = newSeq[float32](a, 0)
+  var idsOwned = newTable[string, int](a)
+  var vbox: array[4, float32] = [0.0, 0.0, 0.0, 0.0]
+  var doc = SvgDocument(alloc: a, nodes: nodes, rootIdx: 0 - 1, width: 0, height: 0, hasViewBox: false, viewBox: vbox, preserve: defaultPreserveAspectRatio(), ids: idsOwned, warnings: warnings, name: name, nodeCounter: 0, dashData: dashData)
+  if xml.rootIdx < 0:
+    fail[void](error.Invalid, "SVG: пустая разметка")
+  let rootElName = xmlNodeName(xml, xml.rootIdx)
+  if not equal(rootElName, "svg"):
+    fail[void](error.Invalid, "SVG: корневой элемент не svg")
+
+  var byId = newTable[string, int](a)
+  defer: byId.destroy()
+  var b = Builder(doc: doc, xml: xml, byId: byId, useStack: newSeq[string](a, 0), useDepth: 0)
+  errdefer: destroySvgDocument(b.doc)
+  registerXmlIds(b, xml.rootIdx)
+
+  let widthText = xmlAttribute(xml, xml.rootIdx, "width")
+  let heightText = xmlAttribute(xml, xml.rootIdx, "height")
+  let viewBoxText = xmlAttribute(xml, xml.rootIdx, "viewBox")
+  var unitScale = float32(1.0)
+  if viewBoxText.len > 0:
+    let vb = parseNumberList(a, viewBoxText)
+    if vb.len == 4:
+      b.doc.hasViewBox = true
+      vbox[0] = vb.get(0)
+      vbox[1] = vb.get(1)
+      vbox[2] = vb.get(2)
+      vbox[3] = vb.get(3)
+      b.doc.viewBox = vbox
+      unitScale = f32Max(f32Abs(vb.get(2)), float32(1e-3))
+    else:
+      b.doc.warnings.add("viewBox: ожидалось 4 числа")
+    vb.destroy()
+  b.doc.preserve = parsePreserveAspectRatio(xmlAttribute(xml, xml.rootIdx, "preserveAspectRatio"))
+  if not b.doc.preserve.valid:
+    b.doc.warnings.add("preserveAspectRatio не разобран — взято xMidYMid meet")
+
+  var width = float32(0.0)
+  var height = float32(0.0)
+  if widthText.len > 0:
+    if not tryParseLengthValueStr(widthText, unitScale, width):
+      addWarningValue(b, "width «", widthText, "» не разобран")
+  if heightText.len > 0:
+    if not tryParseLengthValueStr(heightText, unitScale, height):
+      addWarningValue(b, "height «", heightText, "» не разобран")
+  if width <= float32(0.0):
+    if b.doc.hasViewBox:
+      width = b.doc.viewBox[2]
+    else:
+      width = float32(300.0)
+  if height <= float32(0.0):
+    if b.doc.hasViewBox:
+      height = b.doc.viewBox[3]
+    else:
+      height = float32(150.0)
+  b.doc.width = int(width + float32(0.5))
+  b.doc.height = int(height + float32(0.5))
+  if b.doc.width <= 0:
+    b.doc.width = 1
+  if b.doc.height <= 0:
+    b.doc.height = 1
+
+  var rootTransform = identity()
+  if b.doc.hasViewBox:
+    rootTransform = viewBoxTransform(b.doc.viewBox, b.doc.preserve, width, height)
+
+  let defStyle = defaultStyle(a)
+  let rawRootId = xmlAttribute(xml, xml.rootIdx, "id")
+  var rootId = ""
+  if rawRootId.len > 0:
+    rootId = concat(a, rawRootId, "")
+  var rootPath = newSvgPath(a)
+  var rootClip = newSvgPath(a)
+  var rootChain = newSeq[SvgPath](a, 0)
+  var rootChildren = newSeq[int](a, 0)
+  var rootOpacity = clamp01(parseOptionalNumber(xmlAttribute(xml, xml.rootIdx, "opacity"), float32(1.0)))
+  let rootNode = SvgNode(tag: seSvg, id: rootId, path: rootPath,
+                         fill: defStyle.fill, strokePaint: defStyle.strokePaint,
+                         fillRule: defStyle.fillRule,
+                         strokeWidth: defStyle.strokeWidth,
+                         miterLimit: defStyle.miterLimit, join: defStyle.join,
+                         cap: defStyle.cap, dashStart: defStyle.dashStart,
+                         dashCount: defStyle.dashCount,
+                         dashOffset: defStyle.dashOffset,
+                         localTransform: identity(),
+                         worldTransform: rootTransform, opacity: float32(1.0),
+                         worldOpacity: rootOpacity, clip: rootClip,
+                         hasClip: false, clipChain: rootChain,
+                         children: rootChildren, xmlFillRef: "".bytes(),
+                         xmlStrokeRef: "".bytes())
+  b.doc.nodes.add(rootNode)
+  let rootIdx = b.doc.nodes.len - 1
+  b.doc.rootIdx = rootIdx
+  b.doc.nodeCounter = 1
+
+  let rootStyle = resolveStyle(b, defStyle, xml.rootIdx, unitScale)
+  if rootStyle.visible:
+    let rootEls = elements(a, xml, xml.rootIdx)
+    var k = 0
+    while k < rootEls.len:
+      let childXml = rootEls.get(k)
+      let childIdx = buildNode(b, childXml, rootStyle, rootTransform, rootOpacity, rootChain, unitScale, false)
+      if childIdx >= 0:
+        let np = svgNodeAt(b.doc, rootIdx)
+        np.children.add(childIdx)
+      k = k + 1
+    rootEls.destroy()
+
+  resolvePaints(b, rootIdx)
+  collectIds(b, rootIdx)
+  return b.doc

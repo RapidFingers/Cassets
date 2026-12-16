@@ -1,0 +1,179 @@
+{.profile: system.}
+
+# PNM: P6 (RGB) и P5 (серый) — простейший обмен картинками.
+#
+# Альфа в PNM не хранится. Заголовок текстовый, тело — сырые байты.
+# Все функции, создающие строки/картинки, принимают Allocator первым
+# параметром; сообщения ошибок — статические строковые литералы.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import cassets/image/textconv as textconv
+import cassets/base/writer as writer
+import cassets/image/pixels
+import cassets/image/image
+
+proc encodePnm*(a: Allocator, img: Image): !string {.propagate.} =
+  ## Записывает PNM (P6, RGB без альфы).
+  if isEmpty(img):
+    return ""
+  let ws = textconv.formatIntConv(a, img.width)
+  defer: ws.destroy()
+  let hs = textconv.formatIntConv(a, img.height)
+  defer: hs.destroy()
+  let h1 = concat(a, "P6\n", ws)
+  defer: h1.destroy()
+  let h2 = concat(a, h1, " ")
+  defer: h2.destroy()
+  let h3 = concat(a, h2, hs)
+  defer: h3.destroy()
+  let header = concat(a, h3, "\n255\n")
+  defer: header.destroy()
+  var w = writer.initByteWriter(a, img.width * img.height * 3 + 32)
+  defer: w.destroy()
+  writer.addString(w, header)
+  var y = 0
+  while y < img.height:
+    var x = 0
+    while x < img.width:
+      let at = (y * img.width + x) * BytesPerPixel
+      let rv = img.pixels.get(at)
+      let gv = img.pixels.get(at + 1)
+      let bv = img.pixels.get(at + 2)
+      writer.addU8(w, rv)
+      writer.addU8(w, gv)
+      writer.addU8(w, bv)
+      x = x + 1
+    y = y + 1
+  return writer.writerToString(a, w)
+
+proc encodePgm*(a: Allocator, width: int, height: int,
+                data: Slice[byte]): !string {.propagate.} =
+  ## Записывает PGM (P5, 8-битный серый).
+  if width <= 0 or height <= 0:
+    return ""
+  if data.len < width * height:
+    return fail[string](error.Invalid, "PGM: body too short")
+  let ws = textconv.formatIntConv(a, width)
+  defer: ws.destroy()
+  let hs = textconv.formatIntConv(a, height)
+  defer: hs.destroy()
+  let h1 = concat(a, "P5\n", ws)
+  defer: h1.destroy()
+  let h2 = concat(a, h1, " ")
+  defer: h2.destroy()
+  let h3 = concat(a, h2, hs)
+  defer: h3.destroy()
+  let header = concat(a, h3, "\n255\n")
+  defer: header.destroy()
+  var w = writer.initByteWriter(a, width * height + 32)
+  defer: w.destroy()
+  writer.addString(w, header)
+  let count = width * height
+  var i = 0
+  while i < count:
+    let v = data.at(i)
+    writer.addU8(w, v)
+    i = i + 1
+  return writer.writerToString(a, w)
+
+proc pnmNextToken(a: Allocator, data: string, pos: var int): !string {.propagate.} =
+  ## Следующий токен заголовка: пробелы и комментарии по правилам PNM.
+  let b = data.bytes()
+  var p = pos
+  var skipping = true
+  while skipping:
+    while p < b.len:
+      let ch = b.at(p)
+      if ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n':
+        p = p + 1
+      else:
+        break
+    if p < b.len:
+      let ch2 = b.at(p)
+      if ch2 == '#':
+        var lineDone = false
+        while p < b.len and not lineDone:
+          let c3 = b.at(p)
+          p = p + 1
+          if c3 == '\n':
+            lineDone = true
+      else:
+        skipping = false
+    else:
+      skipping = false
+  var start = p
+  while p < b.len:
+    let ch = b.at(p)
+    if ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n':
+      break
+    p = p + 1
+  pos = p
+  return substring(a, data, start, p - start)
+
+proc pnmParseHeader(a: Allocator, data: string, pos: var int, wOut: var int,
+                    hOut: var int, maxOut: var int): !void {.propagate.} =
+  ## Разбирает размер и максимум заголовка PNM.
+  let wt = pnmNextToken(a, data, pos)
+  defer: wt.destroy()
+  let ht = pnmNextToken(a, data, pos)
+  defer: ht.destroy()
+  let mt = pnmNextToken(a, data, pos)
+  defer: mt.destroy()
+  let wv = textconv.parseIntConv(wt)
+  let hv = textconv.parseIntConv(ht)
+  let mv = textconv.parseIntConv(mt)
+  if wv <= 0 or hv <= 0:
+    fail[void](error.Invalid, "PNM: implausible size")
+  if mv <= 0 or mv > 255:
+    fail[void](error.Invalid, "PNM: only 8-bit max supported")
+  wOut = wv
+  hOut = hv
+  maxOut = mv
+
+proc decodePnm*(a: Allocator, data: string): !Image {.propagate.} =
+  ## Читает PNM: P6 (RGB) или P5 (серый).
+  var pos = 0
+  let magic = pnmNextToken(a, data, pos)
+  defer: magic.destroy()
+  if magic != "P5" and magic != "P6":
+    return fail[Image](error.Invalid, "PNM: only P5 and P6 supported")
+  var w = 0
+  var h = 0
+  var maxValue = 0
+  pnmParseHeader(a, data, pos, w, h, maxValue)
+  if maxValue <= 0:
+    return fail[Image](error.Invalid, "PNM: bad max value")
+  # После максимума стоит ровно один разделитель — с него начинается тело.
+  pos = pos + 1
+  var channels = 1
+  if magic == "P6":
+    channels = 3
+  let totalBytes = w * h * channels
+  if data.len < pos + totalBytes:
+    return fail[Image](error.Invalid, "PNM: body truncated")
+  var img = newImage(a, w, h, transparent8())
+  errdefer: img.destroy()
+  let db = data.bytes()
+  var i = 0
+  let pixelCount = w * h
+  while i < pixelCount:
+    let dst = i * BytesPerPixel
+    if channels == 3:
+      let off = pos + i * 3
+      let rv = db.at(off)
+      let gv = db.at(off + 1)
+      let bv = db.at(off + 2)
+      img.pixels.set(dst, rv)
+      img.pixels.set(dst + 1, gv)
+      img.pixels.set(dst + 2, bv)
+    else:
+      let vv = db.at(pos + i)
+      img.pixels.set(dst, vv)
+      img.pixels.set(dst + 1, vv)
+      img.pixels.set(dst + 2, vv)
+    img.pixels.set(dst + 3, uint8(255))
+    i = i + 1
+  return img

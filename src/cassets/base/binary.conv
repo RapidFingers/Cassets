@@ -1,0 +1,188 @@
+{.profile: system.}
+
+# Чтение байтов с проверкой границ.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import core/fmt
+import cassets/base/bits
+
+type
+  Reader* = object
+    data*: string
+    pos*: int
+
+proc reader*(data: string): Reader =
+  return Reader(data: data, pos: 0)
+
+proc readerLen*(r: Reader): int =
+  return r.data.len
+
+proc readerAtEnd*(r: Reader): bool =
+  return r.pos >= r.data.len
+
+proc require*(r: Reader, offset: int, count: int, what: string): !void {.propagate.} =
+  if offset < 0 or count < 0 or offset + count > r.data.len:
+    fail[void](error.Bounds, "binary: read out of bounds")
+
+proc requireData*(r: Reader, offset: int, count: int): !void {.propagate.} =
+  if offset < 0 or count < 0 or offset + count > r.data.len:
+    fail[void](error.Bounds, "binary: read out of bounds")
+
+proc seek*(r: var Reader, offset: int, what: string): !void {.propagate.} =
+  require(r, offset, 0, what)
+  r.pos = offset
+
+proc skip*(r: var Reader, count: int, what: string): !void {.propagate.} =
+  require(r, r.pos, count, what)
+  r.pos = r.pos + count
+
+proc u8*(r: var Reader, what: string): !uint8 {.propagate.} =
+  require(r, r.pos, 1, what)
+  let b = r.data.bytes()
+  let v = b.at(r.pos)
+  r.pos = r.pos + 1
+  return v
+
+proc i8*(r: var Reader, what: string): !int8 {.propagate.} =
+  let v = u8(r, what)
+  return cast[int8](v)
+
+proc u16*(r: var Reader, what: string): !uint16 {.propagate.} =
+  require(r, r.pos, 2, what)
+  let b = r.data.bytes()
+  let hi = uint16(b.at(r.pos))
+  let lo = uint16(b.at(r.pos + 1))
+  r.pos = r.pos + 2
+  return bor16(shl16(hi, 8), lo)
+
+proc i16*(r: var Reader, what: string): !int16 {.propagate.} =
+  let v = u16(r, what)
+  return cast[int16](v)
+
+proc u32*(r: var Reader, what: string): !uint32 {.propagate.} =
+  require(r, r.pos, 4, what)
+  let b = r.data.bytes()
+  let b0 = shl32(uint32(b.at(r.pos)), 24)
+  let b1 = shl32(uint32(b.at(r.pos + 1)), 16)
+  let b2 = shl32(uint32(b.at(r.pos + 2)), 8)
+  let b3 = uint32(b.at(r.pos + 3))
+  r.pos = r.pos + 4
+  return bor32(bor32(b0, b1), bor32(b2, b3))
+
+proc i32*(r: var Reader, what: string): !int32 {.propagate.} =
+  let v = u32(r, what)
+  return cast[int32](v)
+
+proc u64*(r: var Reader, what: string): !uint64 {.propagate.} =
+  let hi = uint64(u32(r, what))
+  let lo = uint64(u32(r, what))
+  return hi * uint64(4294967296) + lo
+
+proc u8At*(r: Reader, offset: int, what: string): !uint8 {.propagate.} =
+  require(r, offset, 1, what)
+  let b = r.data.bytes()
+  return b.at(offset)
+
+proc i8At*(r: Reader, offset: int, what: string): !int8 {.propagate.} =
+  let v = u8At(r, offset, what)
+  return cast[int8](v)
+
+proc u16At*(r: Reader, offset: int, what: string): !uint16 {.propagate.} =
+  require(r, offset, 2, what)
+  let b = r.data.bytes()
+  let hi = uint16(b.at(offset))
+  let lo = uint16(b.at(offset + 1))
+  return bor16(shl16(hi, 8), lo)
+
+proc i16At*(r: Reader, offset: int, what: string): !int16 {.propagate.} =
+  let v = u16At(r, offset, what)
+  return cast[int16](v)
+
+proc u32At*(r: Reader, offset: int, what: string): !uint32 {.propagate.} =
+  require(r, offset, 4, what)
+  let b = r.data.bytes()
+  let b0 = shl32(uint32(b.at(offset)), 24)
+  let b1 = shl32(uint32(b.at(offset + 1)), 16)
+  let b2 = shl32(uint32(b.at(offset + 2)), 8)
+  let b3 = uint32(b.at(offset + 3))
+  return bor32(bor32(b0, b1), bor32(b2, b3))
+
+proc i32At*(r: Reader, offset: int, what: string): !int32 {.propagate.} =
+  let v = u32At(r, offset, what)
+  return cast[int32](v)
+
+proc u16leAt*(r: Reader, offset: int, what: string): !uint16 {.propagate.} =
+  require(r, offset, 2, what)
+  let b = r.data.bytes()
+  let lo = uint16(b.at(offset))
+  let hi = uint16(b.at(offset + 1))
+  return bor16(lo, shl16(hi, 8))
+
+proc i16leAt*(r: Reader, offset: int, what: string): !int16 {.propagate.} =
+  let v = u16leAt(r, offset, what)
+  return cast[int16](v)
+
+proc u32leAt*(r: Reader, offset: int, what: string): !uint32 {.propagate.} =
+  require(r, offset, 4, what)
+  let b = r.data.bytes()
+  let b0 = uint32(b.at(offset))
+  let b1 = shl32(uint32(b.at(offset + 1)), 8)
+  let b2 = shl32(uint32(b.at(offset + 2)), 16)
+  let b3 = shl32(uint32(b.at(offset + 3)), 24)
+  return bor32(bor32(b0, b1), bor32(b2, b3))
+
+proc i32leAt*(r: Reader, offset: int, what: string): !int32 {.propagate.} =
+  let v = u32leAt(r, offset, what)
+  return cast[int32](v)
+
+proc bytesAt*(a: Allocator, r: Reader, offset: int, count: int, what: string): !string {.propagate.} =
+  require(r, offset, count, what)
+  return substring(a, r.data, offset, count)
+
+proc tag*(a: Allocator, r: Reader, offset: int, what: string): !string {.propagate.} =
+  return bytesAt(a, r, offset, 4, what)
+
+proc describe*(a: Allocator, r: Reader): !string {.propagate.} =
+  let p = formatInt(a, r.pos)
+  defer: p.destroy()
+  let n = formatInt(a, r.data.len)
+  defer: n.destroy()
+  let s1 = concat(a, "Reader(позиция ", p)
+  defer: s1.destroy()
+  let s2 = concat(a, s1, " из ")
+  defer: s2.destroy()
+  let s3 = concat(a, s2, n)
+  defer: s3.destroy()
+  return concat(a, s3, ")")
+
+proc byteAt*(data: string, offset: int): uint8 =
+  let b = data.bytes()
+  return b.at(offset)
+
+proc hexBytes*(a: Allocator, data: string, offset: int, count: int): !string {.propagate.} =
+  let digits = "0123456789abcdef"
+  let db = digits.bytes()
+  let b = data.bytes()
+  let n = b.len
+  var end = offset + count
+  if end > n:
+    end = n
+  var out = newSeq[uint8](a, 0)
+  defer: out.destroy()
+  var i = offset
+  while i < end:
+    if i > offset:
+      out.add(uint8(32))
+    let v = int(b.at(i))
+    let hi = v / 16
+    let lo = v % 16
+    let ch1 = db.at(hi)
+    let ch2 = db.at(lo)
+    out.add(ch1)
+    out.add(ch2)
+    i = i + 1
+  let sl = out.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)

@@ -1,0 +1,55 @@
+{.profile: system.}
+{.header: "<cvnrt_file.h>".}
+
+# Минимальная файловая оболочка поверх runtime cvn_file_*.
+# Нужна, чтобы image/formats и zip.conv читали/писали файлы без импорта
+# core/file (lint выдаёт W-TRY-PROPAGATE на самом модуле stdlib/core/file).
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+
+proc cvnFileOpenLocal(a: Allocator, path: string, mode: string): !pointer
+  {.importc: "cvn_file_open", cdecl.}
+
+proc cvnFileReadLocal(state: pointer, buf: ptr byte, maxBytes: int): !int
+  {.importc: "cvn_file_read", cdecl.}
+
+proc cvnFileWriteLocal(state: pointer, buf: ptr byte, len: int): !void
+  {.importc: "cvn_file_write", cdecl.}
+
+proc cvnFileFlushLocal(state: pointer): !void
+  {.importc: "cvn_file_flush", cdecl.}
+
+proc cvnFileCloseLocal(state: pointer): !void
+  {.importc: "cvn_file_close", cdecl.}
+
+proc cvnFileFreeLocal(state: pointer): void
+  {.importc: "cvn_file_free", cdecl.}
+
+proc fileReadAll*(a: Allocator, path: string): !Seq[byte] {.propagate.} =
+  let st = cvnFileOpenLocal(a, path, "rb")
+  defer: cvnFileFreeLocal(st)
+  var out = newSeq[byte](a, 0)
+  errdefer: out.destroy()
+  let chunk = 65536
+  while true:
+    let old = out.len
+    reserve(out, old + chunk)
+    out.len = old + chunk
+    let view = out.asSlice()
+    let part = view.sub(old, chunk)
+    let n = cvnFileReadLocal(st, part.data, part.len)
+    out.len = old + n
+    if n == 0:
+      break
+  return out
+
+proc fileWriteAll*(a: Allocator, path: string, data: Slice[byte]): !void {.propagate.} =
+  let st = cvnFileOpenLocal(a, path, "wb")
+  defer: cvnFileFreeLocal(st)
+  if data.len > 0:
+    cvnFileWriteLocal(st, data.data, data.len)
+  cvnFileFlushLocal(st)
+  cvnFileCloseLocal(st)

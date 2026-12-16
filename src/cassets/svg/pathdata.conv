@@ -1,0 +1,471 @@
+{.profile: system.}
+
+# Разбор геометрии SVG: d (контур) и готовые фигуры.
+#
+# Отличия:
+#   * parsePathData(a, text) принимает аллокатор первым параметром:
+#     результат владеет Seq команд и точек.
+#   * polylinePath/polygonPath принимают Slice[float32] (плоский список
+#     координат), а не openArray.
+#   * сообщения fail — статические литералы (без позиции в строке d).
+
+import core/mem
+import core/seq
+import core/slice
+import core/string
+import cassets/svg/geometry
+import cassets/svg/color
+
+const
+  ArcSegmentDegrees: float32 = 90.0
+  PiValue: float32 = 3.141592653589793
+  RoundK: float32 = 0.5522847498
+
+type
+  PathReader = object
+    text: string
+    bytes: Slice[byte]
+    pos: int
+
+proc isSepByte(b: byte): bool =
+  return b == ' ' or b == '\t' or b == '\r' or b == '\n' or b == ','
+
+proc prSkipSeparators(r: var PathReader): void =
+  while r.pos < r.bytes.len:
+    if isSepByte(r.bytes.at(r.pos)):
+      r.pos = r.pos + 1
+    else:
+      break
+
+proc prAtEnd(r: PathReader): bool =
+  return r.pos >= r.bytes.len
+
+proc skipSeparatorsAt(tb: Slice[byte], pos: var int): void =
+  while pos < tb.len:
+    if isSepByte(tb.at(pos)):
+      pos = pos + 1
+    else:
+      break
+
+proc prHasNumber(r: PathReader): bool =
+  var pos = r.pos
+  skipSeparatorsAt(r.bytes, pos)
+  if pos >= r.bytes.len:
+    return false
+  let b = r.bytes.at(pos)
+  return (b >= '0' and b <= '9') or b == '+' or b == '-' or b == '.'
+
+proc prReadNumber(r: var PathReader): !float32 {.propagate.} =
+  prSkipSeparators(r)
+  if prAtEnd(r):
+    fail[void](error.Invalid, "SVG: path d: неожиданный конец строки")
+  let start = r.pos
+  let b0 = r.bytes.at(r.pos)
+  if b0 == '+' or b0 == '-':
+    r.pos = r.pos + 1
+  var digits = 0
+  while r.pos < r.bytes.len:
+    let b = r.bytes.at(r.pos)
+    if b < '0' or b > '9':
+      break
+    r.pos = r.pos + 1
+    digits = digits + 1
+  var dotFound = false
+  if r.pos < r.bytes.len:
+    if r.bytes.at(r.pos) == '.':
+      dotFound = true
+  if dotFound:
+    r.pos = r.pos + 1
+    while r.pos < r.bytes.len:
+      let b = r.bytes.at(r.pos)
+      if b < '0' or b > '9':
+        break
+      r.pos = r.pos + 1
+      digits = digits + 1
+  if digits == 0:
+    fail[void](error.Invalid, "SVG: path d: ожидалось число")
+  if r.pos < r.bytes.len:
+    let b = r.bytes.at(r.pos)
+    if b == 'e' or b == 'E':
+      let save = r.pos
+      r.pos = r.pos + 1
+      if r.pos < r.bytes.len:
+        let b2 = r.bytes.at(r.pos)
+        if b2 == '+' or b2 == '-':
+          r.pos = r.pos + 1
+      var expDigits = 0
+      while r.pos < r.bytes.len:
+        let b3 = r.bytes.at(r.pos)
+        if b3 < '0' or b3 > '9':
+          break
+        r.pos = r.pos + 1
+        expDigits = expDigits + 1
+      if expDigits == 0:
+        r.pos = save
+  let sl = r.bytes.sub(start, r.pos - start)
+  return parseFloatSlice(sl)
+
+proc prReadFlag(r: var PathReader): !bool {.propagate.} =
+  prSkipSeparators(r)
+  if prAtEnd(r):
+    fail[void](error.Invalid, "SVG: path d: неожиданный конец строки")
+  let ch = r.bytes.at(r.pos)
+  if ch == '0':
+    r.pos = r.pos + 1
+    return false
+  if ch == '1':
+    r.pos = r.pos + 1
+    return true
+  fail[void](error.Invalid, "SVG: path d: флаг должен быть 0 или 1")
+
+proc arcAngle(ux: float32, uy: float32, vx: float32, vy: float32): float32 =
+  let dot = ux * vx + uy * vy
+  let len = sqrt32(ux * ux + uy * uy) * sqrt32(vx * vx + vy * vy)
+  let denom = f32Max(len, float32(1e-12))
+  var a = acos32(f32Clamp(dot / denom, float32(0.0) - float32(1.0), float32(1.0)))
+  if ux * vy - uy * vx < float32(0.0):
+    a = float32(0.0) - a
+  return a
+
+proc arcToCubics(dst: var SvgPath, rx: float32, ry: float32,
+                 xRotationDegrees: float32, largeArc: bool, sweep: bool,
+                 x: float32, y: float32, currentX: float32,
+                 currentY: float32): !void {.propagate.} =
+  let x1 = currentX
+  let y1 = currentY
+  if x1 == x and y1 == y:
+    return
+  var rxAbs = f32Abs(rx)
+  var ryAbs = f32Abs(ry)
+  if rxAbs < float32(1e-9) or ryAbs < float32(1e-9):
+    dst.lineTo(x, y)
+    return
+  let phi = xRotationDegrees * PiValue / float32(180.0)
+  let cosPhi = cos32(phi)
+  let sinPhi = sin32(phi)
+  let dx2 = (x1 - x) * float32(0.5)
+  let dy2 = (y1 - y) * float32(0.5)
+  let x1p = cosPhi * dx2 + sinPhi * dy2
+  let y1p = float32(0.0) - sinPhi * dx2 + cosPhi * dy2
+  let lambda = (x1p * x1p) / (rxAbs * rxAbs) + (y1p * y1p) / (ryAbs * ryAbs)
+  if lambda > float32(1.0):
+    let scaleV = sqrt32(lambda)
+    rxAbs = rxAbs * scaleV
+    ryAbs = ryAbs * scaleV
+  let rx2 = rxAbs * rxAbs
+  let ry2 = ryAbs * ryAbs
+  let numerator = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p
+  let denominator = rx2 * y1p * y1p + ry2 * x1p * x1p
+  var factor = float32(0.0)
+  if denominator > float32(1e-12):
+    factor = sqrt32(f32Max(numerator / denominator, float32(0.0)))
+    if largeArc == sweep:
+      factor = float32(0.0) - factor
+  let cxp = factor * (rxAbs * y1p / ryAbs)
+  let cyp = factor * (float32(0.0) - ryAbs * x1p / rxAbs)
+  let cx = cosPhi * cxp - sinPhi * cyp + (x1 + x) * float32(0.5)
+  let cy = sinPhi * cxp + cosPhi * cyp + (y1 + y) * float32(0.5)
+  let startAngle = arcAngle(float32(1.0), float32(0.0), (x1p - cxp) / rxAbs, (y1p - cyp) / ryAbs)
+  var sweepAngle = arcAngle((x1p - cxp) / rxAbs, (y1p - cyp) / ryAbs, (float32(0.0) - x1p - cxp) / rxAbs, (float32(0.0) - y1p - cyp) / ryAbs)
+  if not sweep and sweepAngle > float32(0.0):
+    sweepAngle = sweepAngle - float32(2.0) * PiValue
+  elif sweep and sweepAngle < float32(0.0):
+    sweepAngle = sweepAngle + float32(2.0) * PiValue
+  let fullTurn = ArcSegmentDegrees * PiValue / float32(180.0)
+  var segments = int(ceil32(f32Abs(sweepAngle) / fullTurn))
+  if segments < 1:
+    segments = 1
+  let step = sweepAngle / float32(segments)
+  let k = float32(4.0) / float32(3.0) * tan32(step * float32(0.25))
+  var angle0 = startAngle
+  var px = x1
+  var py = y1
+  var i = 0
+  while i < segments:
+    let angle1 = angle0 + step
+    let cosA = cos32(angle1)
+    let sinA = sin32(angle1)
+    let p1x = cosPhi * rxAbs * cosA - sinPhi * ryAbs * sinA + cx
+    let p1y = sinPhi * rxAbs * cosA + cosPhi * ryAbs * sinA + cy
+    let cos0 = cos32(angle0)
+    let sin0 = sin32(angle0)
+    let d0x = float32(0.0) - cosPhi * rxAbs * sin0 - sinPhi * ryAbs * cos0
+    let d0y = float32(0.0) - sinPhi * rxAbs * sin0 + cosPhi * ryAbs * cos0
+    let d1x = float32(0.0) - cosPhi * rxAbs * sinA - sinPhi * ryAbs * cosA
+    let d1y = float32(0.0) - sinPhi * rxAbs * sinA + cosPhi * ryAbs * cosA
+    let c1x = px + d0x * k
+    let c1y = py + d0y * k
+    let c2x = p1x - d1x * k
+    let c2y = p1y - d1y * k
+    dst.cubicTo(c1x, c1y, c2x, c2y, p1x, p1y)
+    angle0 = angle1
+    px = p1x
+    py = p1y
+    i = i + 1
+
+proc parsePathData*(a: Allocator, text: string): !SvgPath {.propagate.} =
+  var result = newSvgPath(a)
+  errdefer: destroyPath(result)
+  var r = PathReader(text: text, bytes: text.bytes(), pos: 0)
+  prSkipSeparators(r)
+  if prAtEnd(r):
+    return result
+  var currentX = float32(0.0)
+  var currentY = float32(0.0)
+  var startX = float32(0.0)
+  var startY = float32(0.0)
+  var hasCurrent = false
+  var lastControlX = float32(0.0)
+  var lastControlY = float32(0.0)
+  var lastCommand = byte(0)
+  while true:
+    prSkipSeparators(r)
+    if prAtEnd(r):
+      break
+    let ch = r.bytes.at(r.pos)
+    let known = ch == 'M' or ch == 'm' or ch == 'L' or ch == 'l' or ch == 'H' or ch == 'h' or ch == 'V' or ch == 'v' or ch == 'C' or ch == 'c' or ch == 'S' or ch == 's' or ch == 'Q' or ch == 'q' or ch == 'T' or ch == 't' or ch == 'A' or ch == 'a' or ch == 'Z' or ch == 'z'
+    if not known:
+      fail[void](error.Invalid, "SVG: path d: неизвестная команда")
+    r.pos = r.pos + 1
+    let command = ch
+    let relative = command >= 'a' and command <= 'z'
+    var upper = command
+    if relative:
+      upper = byte(int(command) - 32)
+    if upper == 'M':
+      var first = true
+      while prHasNumber(r):
+        var x = prReadNumber(r)
+        var y = prReadNumber(r)
+        if relative and hasCurrent:
+          x = x + currentX
+          y = y + currentY
+        if first:
+          result.moveTo(x, y)
+          startX = x
+          startY = y
+          first = false
+        else:
+          result.lineTo(x, y)
+        currentX = x
+        currentY = y
+        hasCurrent = true
+      if first:
+        fail[void](error.Invalid, "SVG: path d: команда M без координат")
+      lastCommand = command
+    elif upper == 'L':
+      while prHasNumber(r):
+        var x = prReadNumber(r)
+        var y = prReadNumber(r)
+        if relative:
+          x = x + currentX
+          y = y + currentY
+        result.lineTo(x, y)
+        currentX = x
+        currentY = y
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'H':
+      while prHasNumber(r):
+        var x = prReadNumber(r)
+        if relative:
+          x = x + currentX
+        result.lineTo(x, currentY)
+        currentX = x
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'V':
+      while prHasNumber(r):
+        var y = prReadNumber(r)
+        if relative:
+          y = y + currentY
+        result.lineTo(currentX, y)
+        currentY = y
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'C':
+      while prHasNumber(r):
+        var c1x = prReadNumber(r)
+        var c1y = prReadNumber(r)
+        var c2x = prReadNumber(r)
+        var c2y = prReadNumber(r)
+        var x = prReadNumber(r)
+        var y = prReadNumber(r)
+        if relative:
+          c1x = c1x + currentX
+          c1y = c1y + currentY
+          c2x = c2x + currentX
+          c2y = c2y + currentY
+          x = x + currentX
+          y = y + currentY
+        result.cubicTo(c1x, c1y, c2x, c2y, x, y)
+        lastControlX = c2x
+        lastControlY = c2y
+        currentX = x
+        currentY = y
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'S':
+      while prHasNumber(r):
+        var c2x = prReadNumber(r)
+        var c2y = prReadNumber(r)
+        var x = prReadNumber(r)
+        var y = prReadNumber(r)
+        if relative:
+          c2x = c2x + currentX
+          c2y = c2y + currentY
+          x = x + currentX
+          y = y + currentY
+        var c1x = currentX
+        var c1y = currentY
+        if lastCommand == 'C' or lastCommand == 'c' or lastCommand == 'S' or lastCommand == 's':
+          c1x = float32(2.0) * currentX - lastControlX
+          c1y = float32(2.0) * currentY - lastControlY
+        result.cubicTo(c1x, c1y, c2x, c2y, x, y)
+        lastControlX = c2x
+        lastControlY = c2y
+        currentX = x
+        currentY = y
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'Q':
+      while prHasNumber(r):
+        var cx = prReadNumber(r)
+        var cy = prReadNumber(r)
+        var x = prReadNumber(r)
+        var y = prReadNumber(r)
+        if relative:
+          cx = cx + currentX
+          cy = cy + currentY
+          x = x + currentX
+          y = y + currentY
+        result.quadTo(cx, cy, x, y)
+        lastControlX = cx
+        lastControlY = cy
+        currentX = x
+        currentY = y
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'T':
+      while prHasNumber(r):
+        var x = prReadNumber(r)
+        var y = prReadNumber(r)
+        if relative:
+          x = x + currentX
+          y = y + currentY
+        var cx = currentX
+        var cy = currentY
+        if lastCommand == 'Q' or lastCommand == 'q' or lastCommand == 'T' or lastCommand == 't':
+          cx = float32(2.0) * currentX - lastControlX
+          cy = float32(2.0) * currentY - lastControlY
+        result.quadTo(cx, cy, x, y)
+        lastControlX = cx
+        lastControlY = cy
+        currentX = x
+        currentY = y
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'A':
+      while prHasNumber(r):
+        let rx = prReadNumber(r)
+        let ry = prReadNumber(r)
+        let xRotation = prReadNumber(r)
+        let largeArc = prReadFlag(r)
+        let sweep = prReadFlag(r)
+        var x = prReadNumber(r)
+        var y = prReadNumber(r)
+        if relative:
+          x = x + currentX
+          y = y + currentY
+        arcToCubics(result, rx, ry, xRotation, largeArc, sweep, x, y, currentX, currentY)
+        currentX = x
+        currentY = y
+        hasCurrent = true
+      lastCommand = command
+    elif upper == 'Z':
+      result.close()
+      currentX = startX
+      currentY = startY
+      lastCommand = command
+    else:
+      fail[void](error.Invalid, "SVG: path d: неизвестная команда")
+  return result
+
+proc rectPath*(a: Allocator, x: float32, y: float32, w: float32, h: float32,
+               rx: float32, ry: float32): !SvgPath {.propagate.} =
+  var result = newSvgPath(a)
+  errdefer: destroyPath(result)
+  if w <= float32(0.0) or h <= float32(0.0):
+    return result
+  var rxx = rx
+  var ryy = ry
+  if rxx < float32(0.0):
+    rxx = float32(0.0)
+  if ryy < float32(0.0):
+    ryy = float32(0.0)
+  rxx = f32Min(rxx, w * float32(0.5))
+  ryy = f32Min(ryy, h * float32(0.5))
+  if rxx <= float32(0.0) or ryy <= float32(0.0):
+    result.moveTo(x, y)
+    result.lineTo(x + w, y)
+    result.lineTo(x + w, y + h)
+    result.lineTo(x, y + h)
+    result.close()
+    return result
+  let kx = rxx * RoundK
+  let ky = ryy * RoundK
+  let x1 = x + w
+  let y1 = y + h
+  result.moveTo(x + rxx, y)
+  result.lineTo(x1 - rxx, y)
+  result.cubicTo(x1 - rxx + kx, y, x1, y + ryy - ky, x1, y + ryy)
+  result.lineTo(x1, y1 - ryy)
+  result.cubicTo(x1, y1 - ryy + ky, x1 - rxx + kx, y1, x1 - rxx, y1)
+  result.lineTo(x + rxx, y1)
+  result.cubicTo(x + rxx - kx, y1, x, y1 - ryy + ky, x, y1 - ryy)
+  result.lineTo(x, y + ryy)
+  result.cubicTo(x, y + ryy - ky, x + rxx - kx, y, x + rxx, y)
+  result.close()
+  return result
+
+proc ellipsePath*(a: Allocator, cx: float32, cy: float32, rx: float32, ry: float32): !SvgPath {.propagate.} =
+  var result = newSvgPath(a)
+  errdefer: destroyPath(result)
+  if rx <= float32(0.0) or ry <= float32(0.0):
+    return result
+  let kx = rx * RoundK
+  let ky = ry * RoundK
+  result.moveTo(cx + rx, cy)
+  result.cubicTo(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+  result.cubicTo(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+  result.cubicTo(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+  result.cubicTo(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+  result.close()
+  return result
+
+proc circlePath*(a: Allocator, cx: float32, cy: float32, r: float32): !SvgPath {.propagate.} =
+  return ellipsePath(a, cx, cy, r, r)
+
+proc linePath*(a: Allocator, x1: float32, y1: float32, x2: float32, y2: float32): !SvgPath {.propagate.} =
+  var result = newSvgPath(a)
+  errdefer: destroyPath(result)
+  result.moveTo(x1, y1)
+  result.lineTo(x2, y2)
+  return result
+
+proc polylinePath*(a: Allocator, points: Slice[float32], closed: bool): !SvgPath {.propagate.} =
+  var result = newSvgPath(a)
+  errdefer: destroyPath(result)
+  if points.len < 4:
+    return result
+  result.moveTo(points.at(0), points.at(1))
+  var i = 2
+  while i + 1 < points.len:
+    result.lineTo(points.at(i), points.at(i + 1))
+    i = i + 2
+  if closed:
+    result.close()
+  return result
+
+proc polygonPath*(a: Allocator, points: Slice[float32]): !SvgPath {.propagate.} =
+  return polylinePath(a, points, true)

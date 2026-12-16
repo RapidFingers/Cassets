@@ -1,0 +1,32 @@
+{.profile: system.}
+import core/mem
+import core/io
+import cassets/base/binary as binary
+import cassets/base/writer as writer
+import cassets/base/checksums as checksums
+import cassets/base/bits as bits
+
+proc main(): !void {.propagate.} =
+  let a = cAllocator()
+  let data = "ABC"
+  var r = binary.reader(data)
+  assert(binary.readerLen(r) == 3)
+  let b1 = binary.u8(r, "b")
+  assert(b1 == uint8(65))
+  let w = binary.u16(r, "u16")
+  assert(w == uint16(0x4243))
+  let u = binary.u16leAt(r, 0, "le")
+  assert(u == uint16(0x4241))
+  let h = binary.hexBytes(a, data, 0, 3)
+  defer: h.destroy()
+  var wr = writer.initByteWriter(a, 8)
+  defer: wr.destroy()
+  writer.addU8(wr, uint8(65))
+  writer.addU16be(wr, uint16(0x4243))
+  let out = writer.writerToString(a, wr)
+  defer: out.destroy()
+  assert(out.len == 3)
+  assert(checksums.crc32String("123456789") == uint32(0xCBF43926))
+  assert(checksums.adler32String("Wikipedia") == uint32(0x11E60398))
+  assert(bits.bxor8(uint8(0xAA), uint8(0x55)) == uint8(0xFF))
+  assert(bits.shl32(uint32(1), 24) == uint32(16777216))

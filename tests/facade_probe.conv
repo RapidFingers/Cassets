@@ -1,0 +1,19 @@
+{.profile: system.}
+import core/mem
+import core/io
+import core/seq
+import cassets
+
+proc main(): !void {.propagate.} =
+  let a = cAllocator()
+  let img = images.newImageEmpty(a, 2, 2)
+  defer: img.destroy()
+  assert(img.width == 2)
+  let pb = pixels.rgba8(uint8(10), uint8(20), uint8(30), uint8(255))
+  assert(pixels.isOpaque(pb))
+  let line = "hello"
+  assert(binary.readerLen(binary.reader(line)) == 5)
+  assert(checksums.crc32String("123456789") == uint32(0xCBF43926))
+  assert(svg.isSvgData("<svg/>"))
+  assert(svg.isSvgData("<?xml version=\"1.0\"?><svg/>"))
+  println("facade-check-ok")

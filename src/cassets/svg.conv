@@ -1,0 +1,57 @@
+{.profile: system.}
+
+# Фасад SVG: разбор разметки в дерево узлов.
+#
+#   import cassets/svg as svg
+#   var doc = try svg.readSvgFile(a, "icon.svg")
+#   defer: destroySvgDocument(doc)
+
+import core/mem
+import core/string
+import core/seq
+import core/slice
+import core/file
+import core/fs
+import cassets/svg/xml
+import cassets/svg/geometry
+import cassets/svg/color
+import cassets/svg/transform
+import cassets/svg/pathdata
+import cassets/svg/document
+
+export from cassets/svg/xml
+export from cassets/svg/geometry
+export from cassets/svg/color
+export from cassets/svg/transform
+export from cassets/svg/pathdata
+export from cassets/svg/document
+
+proc readSvgFile*(a: Allocator, path: string): !SvgDocument {.propagate.} =
+  var dataSeq = readFile(a, path)
+  defer: dataSeq.destroy()
+  let sl = dataSeq.asSlice()
+  let source = fromBytePtr(a, sl.data, sl.len)
+  defer: source.destroy()
+  let base = pathBase(a, path)
+  return parseSvgDocument(a, source, base)
+
+proc isSvgData*(data: string): bool =
+  let db = data.bytes()
+  var i = 0
+  while i < db.len:
+    let ch = db.at(i)
+    if ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n':
+      i = i + 1
+    else:
+      break
+  let head = db.sub(i, db.len - i)
+  if head.len < 4:
+    return false
+  if head.at(0) == '<' and head.at(1) == 's' and head.at(2) == 'v' and head.at(3) == 'g':
+    return true
+  if head.len >= 5:
+    if head.at(0) == '<' and head.at(1) == '?' and head.at(2) == 'x' and head.at(3) == 'm' and head.at(4) == 'l':
+      return true
+  if head.at(0) == '<' and head.at(1) == '!':
+    return true
+  return false

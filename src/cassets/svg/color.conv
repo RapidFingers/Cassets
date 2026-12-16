@@ -1,0 +1,595 @@
+{.profile: system.}
+
+# Краски и цвета SVG.
+#
+# Отличия:
+#   * нет параметров по умолчанию: parseColor/parsePaint используют чёрный
+#     currentColor, parseColorWith/parsePaintWith принимают его явно.
+#   * SvgPaint хранит свои stops в Seq и alloc; владелец вызывает destroyPaint().
+#   * parseFloatOrFail разбирает число без исключений (как и в Nim — ошибка
+#     error.Invalid с литеральным сообщением).
+#   * describePaint -> describePaint (уникальное имя на уровне библиотеки).
+
+import core/mem
+import core/seq
+import core/slice
+import core/string
+import cassets/svg/geometry
+
+type
+  SvgPaintKind* = enum
+    spNone
+    spSolid
+    spLinear
+    spRadial
+
+  SvgSpread* = enum
+    ssPad
+    ssRepeat
+    ssReflect
+
+  SvgStop* = object
+    offset*: float32
+    color*: array[4, float32]
+
+  SvgPaint* = object
+    kind*: SvgPaintKind
+    color*: array[4, float32]
+    x1*, y1*, x2*, y2*: float32
+    cx*, cy*, r*: float32
+    fx*, fy*: float32
+    hasFocus*: bool
+    spread*: SvgSpread
+    stops*: Seq[SvgStop]
+    alloc*: Allocator
+
+const ColorNames: array[148, string] = [
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige",
+    "bisque", "black", "blanchedalmond", "blue", "blueviolet", "brown",
+    "burlywood", "cadetblue", "chartreuse", "chocolate", "coral", "cornflowerblue",
+    "cornsilk", "crimson", "cyan", "darkblue", "darkcyan", "darkgoldenrod",
+    "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta", "darkolivegreen",
+    "darkorange", "darkorchid", "darkred", "darksalmon", "darkseagreen", "darkslateblue",
+    "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink", "deepskyblue",
+    "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen",
+    "fuchsia", "gainsboro", "ghostwhite", "gold", "goldenrod", "gray",
+    "green", "greenyellow", "grey", "honeydew", "hotpink", "indianred",
+    "indigo", "ivory", "khaki", "lavender", "lavenderblush", "lawngreen",
+    "lemonchiffon", "lightblue", "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray",
+    "lightgreen", "lightgrey", "lightpink", "lightsalmon", "lightseagreen", "lightskyblue",
+    "lightslategray", "lightslategrey", "lightsteelblue", "lightyellow", "lime", "limegreen",
+    "linen", "magenta", "maroon", "mediumaquamarine", "mediumblue", "mediumorchid",
+    "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise", "mediumvioletred",
+    "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy",
+    "oldlace", "olive", "olivedrab", "orange", "orangered", "orchid",
+    "palegoldenrod", "palegreen", "paleturquoise", "palevioletred", "papayawhip", "peachpuff",
+    "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple",
+    "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown",
+    "seagreen", "seashell", "sienna", "silver", "skyblue", "slateblue",
+    "slategray", "slategrey", "snow", "springgreen", "steelblue", "tan",
+    "teal", "thistle", "tomato", "turquoise", "violet", "wheat",
+    "white", "whitesmoke", "yellow", "yellowgreen"
+]
+
+const ColorHexes: array[148, string] = [
+    "f0f8ff", "faebd7", "00ffff", "7fffd4", "f0ffff", "f5f5dc",
+    "ffe4c4", "000000", "ffebcd", "0000ff", "8a2be2", "a52a2a",
+    "deb887", "5f9ea0", "7fff00", "d2691e", "ff7f50", "6495ed",
+    "fff8dc", "dc143c", "00ffff", "00008b", "008b8b", "b8860b",
+    "a9a9a9", "006400", "a9a9a9", "bdb76b", "8b008b", "556b2f",
+    "ff8c00", "9932cc", "8b0000", "e9967a", "8fbc8f", "483d8b",
+    "2f4f4f", "2f4f4f", "00ced1", "9400d3", "ff1493", "00bfff",
+    "696969", "696969", "1e90ff", "b22222", "fffaf0", "228b22",
+    "ff00ff", "dcdcdc", "f8f8ff", "ffd700", "daa520", "808080",
+    "008000", "adff2f", "808080", "f0fff0", "ff69b4", "cd5c5c",
+    "4b0082", "fffff0", "f0e68c", "e6e6fa", "fff0f5", "7cfc00",
+    "fffacd", "add8e6", "f08080", "e0ffff", "fafad2", "d3d3d3",
+    "90ee90", "d3d3d3", "ffb6c1", "ffa07a", "20b2aa", "87cefa",
+    "778899", "778899", "b0c4de", "ffffe0", "00ff00", "32cd32",
+    "faf0e6", "ff00ff", "800000", "66cdaa", "0000cd", "ba55d3",
+    "9370db", "3cb371", "7b68ee", "00fa9a", "48d1cc", "c71585",
+    "191970", "f5fffa", "ffe4e1", "ffe4b5", "ffdead", "000080",
+    "fdf5e6", "808000", "6b8e23", "ffa500", "ff4500", "da70d6",
+    "eee8aa", "98fb98", "afeeee", "db7093", "ffefd5", "ffdab9",
+    "cd853f", "ffc0cb", "dda0dd", "b0e0e6", "800080", "663399",
+    "ff0000", "bc8f8f", "4169e1", "8b4513", "fa8072", "f4a460",
+    "2e8b57", "fff5ee", "a0522d", "c0c0c0", "87ceeb", "6a5acd",
+    "708090", "708090", "fffafa", "00ff7f", "4682b4", "d2b48c",
+    "008080", "d8bfd8", "ff6347", "40e0d0", "ee82ee", "f5deb3",
+    "ffffff", "f5f5f5", "ffff00", "9acd32"
+]
+
+proc isSpaceByte(b: byte): bool =
+  return b == ' ' or b == '\t' or b == '\r' or b == '\n'
+
+proc lowerByte(b: byte): byte =
+  if b >= 'A' and b <= 'Z':
+    return byte(int(b) + 32)
+  return b
+
+proc sliceTrim(sl: Slice[byte]): Slice[byte] =
+  var s = 0
+  while s < sl.len:
+    if not isSpaceByte(sl.at(s)):
+      break
+    s = s + 1
+  var e = sl.len
+  while e > s:
+    if not isSpaceByte(sl.at(e - 1)):
+      break
+    e = e - 1
+  if e <= s:
+    return sl.sub(0, 0)
+  return sl.sub(s, e - s)
+
+proc sliceEqLitLower(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len != lb.len:
+    return false
+  var i = 0
+  while i < sl.len:
+    if lowerByte(sl.at(i)) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceStartsLit(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len < lb.len:
+    return false
+  var i = 0
+  while i < lb.len:
+    if sl.at(i) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceEndsLitLower(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len < lb.len:
+    return false
+  let base = sl.len - lb.len
+  var i = 0
+  while i < lb.len:
+    if lowerByte(sl.at(base + i)) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc sliceFindByte(sl: Slice[byte], ch: byte, start: int): int =
+  var i = start
+  while i < sl.len:
+    if sl.at(i) == ch:
+      return i
+    i = i + 1
+  return 0 - 1
+
+proc sliceLastByte(sl: Slice[byte], ch: byte): int =
+  var i = sl.len - 1
+  while i >= 0:
+    if sl.at(i) == ch:
+      return i
+    i = i - 1
+  return 0 - 1
+
+proc parseFloatSlice*(sl: Slice[byte]): !float32 =
+  var i = 0
+  while i < sl.len:
+    if not isSpaceByte(sl.at(i)):
+      break
+    i = i + 1
+  var e = sl.len
+  while e > i:
+    if not isSpaceByte(sl.at(e - 1)):
+      break
+    e = e - 1
+  if i >= e:
+    return fail[float32](error.Invalid, "SVG: пустое число")
+  var neg = false
+  let first = sl.at(i)
+  if first == '+' or first == '-':
+    if first == '-':
+      neg = true
+    i = i + 1
+  var digits = 0
+  var mant = float64(0.0)
+  while i < e:
+    let b = sl.at(i)
+    if b < '0' or b > '9':
+      break
+    mant = mant * 10.0 + float64(int(b) - int('0'))
+    digits = digits + 1
+    i = i + 1
+  var fracDigits = 0
+  var dotFound = false
+  if i < e:
+    if sl.at(i) == '.':
+      dotFound = true
+  if dotFound:
+    i = i + 1
+    while i < e:
+      let b = sl.at(i)
+      if b < '0' or b > '9':
+        break
+      mant = mant * 10.0 + float64(int(b) - int('0'))
+      digits = digits + 1
+      fracDigits = fracDigits + 1
+      i = i + 1
+  if digits == 0:
+    return fail[float32](error.Invalid, "SVG: не число")
+  var expVal = 0
+  var expFound = false
+  if i < e:
+    let eb = sl.at(i)
+    if eb == 'e' or eb == 'E':
+      expFound = true
+  if expFound:
+    let save = i
+    i = i + 1
+    var expNeg = false
+    var expSignFound = false
+    if i < e:
+      let sb = sl.at(i)
+      if sb == '+' or sb == '-':
+        expSignFound = true
+    if expSignFound:
+      if sl.at(i) == '-':
+        expNeg = true
+      i = i + 1
+    var expDigits = 0
+    while i < e:
+      let b = sl.at(i)
+      if b < '0' or b > '9':
+        break
+      expVal = expVal * 10 + (int(b) - int('0'))
+      expDigits = expDigits + 1
+      i = i + 1
+    if expDigits == 0:
+      i = save
+      expVal = 0
+      expNeg = false
+    else:
+      if expNeg:
+        expVal = 0 - expVal
+  if i != e:
+    return fail[float32](error.Invalid, "SVG: лишние данные в числе")
+  var scale = expVal - fracDigits
+  if scale > 400 or scale < 0 - 400:
+    return fail[float32](error.Bounds, "SVG: порядок числа вне диапазона")
+  var v = mant
+  if scale > 0:
+    var k = 0
+    while k < scale:
+      v = v * 10.0
+      k = k + 1
+  elif scale < 0:
+    var k = 0
+    let n = 0 - scale
+    while k < n:
+      v = v / 10.0
+      k = k + 1
+  if neg:
+    v = 0.0 - v
+  return float32(v)
+
+proc parseFloatOrFail*(text: string): !float32 {.propagate.} =
+  let sl = trim(text)
+  return parseFloatSlice(sl)
+
+proc parseHexBody(body: Slice[byte]): !array[4, float32] =
+  let n = body.len
+  if n != 3 and n != 4 and n != 6 and n != 8:
+    return fail[array[4, float32]](error.Invalid, "SVG: неверная длина hex-цвета")
+  var digs: array[8, int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  var i = 0
+  while i < n:
+    let ch = body.at(i)
+    var d = 0 - 1
+    if ch >= '0' and ch <= '9':
+      d = int(ch) - int('0')
+    elif ch >= 'a' and ch <= 'f':
+      d = int(ch) - int('a') + 10
+    elif ch >= 'A' and ch <= 'F':
+      d = int(ch) - int('A') + 10
+    if d < 0:
+      return fail[array[4, float32]](error.Invalid, "SVG: не hex-цифра")
+    digs[i] = d
+    i = i + 1
+  var res: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+  let d255 = float32(255.0)
+  if n == 3:
+    res[0] = float32(digs[0] * 17) / d255
+    res[1] = float32(digs[1] * 17) / d255
+    res[2] = float32(digs[2] * 17) / d255
+  elif n == 4:
+    res[0] = float32(digs[0] * 17) / d255
+    res[1] = float32(digs[1] * 17) / d255
+    res[2] = float32(digs[2] * 17) / d255
+    res[3] = float32(digs[3] * 17) / d255
+  elif n == 6:
+    res[0] = float32(digs[0] * 16 + digs[1]) / d255
+    res[1] = float32(digs[2] * 16 + digs[3]) / d255
+    res[2] = float32(digs[4] * 16 + digs[5]) / d255
+  else:
+    res[0] = float32(digs[0] * 16 + digs[1]) / d255
+    res[1] = float32(digs[2] * 16 + digs[3]) / d255
+    res[2] = float32(digs[4] * 16 + digs[5]) / d255
+    res[3] = float32(digs[6] * 16 + digs[7]) / d255
+  return res
+
+proc namedHex(sl: Slice[byte]): string =
+  var i = 0
+  while i < ColorNames.len:
+    if sliceEqLitLower(sl, ColorNames[i]):
+      return ColorHexes[i]
+    i = i + 1
+  return ""
+
+proc parseNumberComponent(sl: Slice[byte], percentScale: float32): !float32 {.propagate.} =
+  let t = sliceTrim(sl)
+  if t.len == 0:
+    fail[void](error.Invalid, "SVG: пустая компонента цвета")
+  if t.at(t.len - 1) == '%':
+    let value = parseFloatSlice(t.sub(0, t.len - 1))
+    return f32Clamp(value / float32(100.0), float32(0.0), float32(1.0))
+  let value = parseFloatSlice(t)
+  return f32Clamp(value / percentScale, float32(0.0), float32(1.0))
+
+proc parseFunctionColor(a: Allocator, token: Slice[byte]): !array[4, float32] {.propagate.} =
+  var res: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+  let openIdx = sliceFindByte(token, '(', 0)
+  let closeIdx = sliceLastByte(token, ')')
+  if openIdx < 0 or closeIdx < openIdx:
+    fail[void](error.Invalid, "SVG: неверная запись цвета: ожидалось имя(…)")
+  let name = sliceTrim(token.sub(0, openIdx))
+  let body = token.sub(openIdx + 1, closeIdx - openIdx - 1)
+  var parts = newSeq[Slice[byte]](a, 0)
+  defer: parts.destroy()
+  var curStart = 0 - 1
+  var i = 0
+  while i < body.len:
+    let ch = body.at(i)
+    let isSep = ch == ',' or ch == '/' or isSpaceByte(ch)
+    if isSep:
+      if curStart >= 0:
+        let piece = sliceTrim(body.sub(curStart, i - curStart))
+        if piece.len > 0:
+          parts.add(piece)
+        curStart = 0 - 1
+    else:
+      if curStart < 0:
+        curStart = i
+    i = i + 1
+  if curStart >= 0:
+    let piece = sliceTrim(body.sub(curStart, body.len - curStart))
+    if piece.len > 0:
+      parts.add(piece)
+  if sliceEqLitLower(name, "rgb") or sliceEqLitLower(name, "rgba"):
+    if parts.len < 3:
+      fail[void](error.Invalid, "SVG: в rgb() меньше трёх компонент")
+    let p0 = parts.get(0)
+    var usesPercent = false
+    if p0.len > 0:
+      if p0.at(p0.len - 1) == '%':
+        usesPercent = true
+    var scale = float32(255.0)
+    if usesPercent:
+      scale = float32(1.0)
+    var k = 0
+    while k < 3:
+      let part = parts.get(k)
+      res[k] = parseNumberComponent(part, scale)
+      k = k + 1
+    if parts.len >= 4:
+      let p3 = parts.get(3)
+      var p3pct = false
+      if p3.len > 0:
+        if p3.at(p3.len - 1) == '%':
+          p3pct = true
+      if p3pct:
+        let av = parseFloatSlice(p3.sub(0, p3.len - 1))
+        res[3] = f32Clamp(av / float32(100.0), float32(0.0), float32(1.0))
+      else:
+        let av = parseFloatSlice(p3)
+        res[3] = f32Clamp(av, float32(0.0), float32(1.0))
+    return res
+
+  if sliceEqLitLower(name, "hsl") or sliceEqLitLower(name, "hsla"):
+    if parts.len < 3:
+      fail[void](error.Invalid, "SVG: в hsl() меньше трёх компонент")
+    let hueText = parts.get(0)
+    var hue = float32(0.0)
+    if sliceEndsLitLower(hueText, "deg"):
+      hue = parseFloatSlice(hueText.sub(0, hueText.len - 3))
+    elif sliceEndsLitLower(hueText, "rad"):
+      hue = parseFloatSlice(hueText.sub(0, hueText.len - 3)) * float32(180.0) / float32(3.141592653589793)
+    elif sliceEndsLitLower(hueText, "turn"):
+      hue = parseFloatSlice(hueText.sub(0, hueText.len - 4)) * float32(360.0)
+    else:
+      hue = parseFloatSlice(hueText)
+    hue = hue - float32(360.0) * floor32(hue / float32(360.0))
+
+    var sat = float32(0.0)
+    var light = float32(0.0)
+    let p1 = parts.get(1)
+    var p1pct = false
+    if p1.len > 0:
+      if p1.at(p1.len - 1) == '%':
+        p1pct = true
+    if p1pct:
+      let sv = parseFloatSlice(p1.sub(0, p1.len - 1))
+      sat = f32Clamp(sv / float32(100.0), float32(0.0), float32(1.0))
+    else:
+      let sv = parseFloatSlice(p1)
+      sat = f32Clamp(sv, float32(0.0), float32(1.0))
+    let p2 = parts.get(2)
+    var p2pct = false
+    if p2.len > 0:
+      if p2.at(p2.len - 1) == '%':
+        p2pct = true
+    if p2pct:
+      let lv = parseFloatSlice(p2.sub(0, p2.len - 1))
+      light = f32Clamp(lv / float32(100.0), float32(0.0), float32(1.0))
+    else:
+      let lv = parseFloatSlice(p2)
+      light = f32Clamp(lv, float32(0.0), float32(1.0))
+
+    let chroma = (float32(1.0) - f32Abs(float32(2.0) * light - float32(1.0))) * sat
+    let sector = hue / float32(60.0)
+    let sectorMod = sector - float32(2.0) * floor32(sector / float32(2.0))
+    let second = chroma * (float32(1.0) - f32Abs(sectorMod - float32(1.0)))
+    var r1 = float32(0.0)
+    var g1 = float32(0.0)
+    var b1 = float32(0.0)
+    if sector < float32(1.0):
+      r1 = chroma
+      g1 = second
+      b1 = float32(0.0)
+    elif sector < float32(2.0):
+      r1 = second
+      g1 = chroma
+      b1 = float32(0.0)
+    elif sector < float32(3.0):
+      r1 = float32(0.0)
+      g1 = chroma
+      b1 = second
+    elif sector < float32(4.0):
+      r1 = float32(0.0)
+      g1 = second
+      b1 = chroma
+    elif sector < float32(5.0):
+      r1 = second
+      g1 = float32(0.0)
+      b1 = chroma
+    else:
+      r1 = chroma
+      g1 = float32(0.0)
+      b1 = second
+    let shift = light - chroma * float32(0.5)
+    res[0] = f32Clamp(r1 + shift, float32(0.0), float32(1.0))
+    res[1] = f32Clamp(g1 + shift, float32(0.0), float32(1.0))
+    res[2] = f32Clamp(b1 + shift, float32(0.0), float32(1.0))
+    if parts.len >= 4:
+      let p3 = parts.get(3)
+      var p3pct2 = false
+      if p3.len > 0:
+        if p3.at(p3.len - 1) == '%':
+          p3pct2 = true
+      if p3pct2:
+        let av = parseFloatSlice(p3.sub(0, p3.len - 1))
+        res[3] = f32Clamp(av / float32(100.0), float32(0.0), float32(1.0))
+      else:
+        let av = parseFloatSlice(p3)
+        res[3] = f32Clamp(av, float32(0.0), float32(1.0))
+    return res
+
+  fail[void](error.Invalid, "SVG: неизвестная функция цвета")
+
+proc parseColorCore(a: Allocator, tokenIn: Slice[byte], current: array[4, float32]): !array[4, float32] {.propagate.} =
+  let token = sliceTrim(tokenIn)
+  if token.len == 0:
+    fail[void](error.Invalid, "SVG: пустое значение цвета")
+  if token.at(0) == '#':
+    return parseHexBody(token.sub(1, token.len - 1))
+  if sliceFindByte(token, '(', 0) >= 0:
+    return parseFunctionColor(a, token)
+  if sliceEqLitLower(token, "transparent"):
+    var res: array[4, float32] = [0.0, 0.0, 0.0, 0.0]
+    return res
+  if sliceEqLitLower(token, "currentcolor"):
+    return current
+  let hex = namedHex(token)
+  if hex.len > 0:
+    return parseHexBody(hex.bytes())
+  fail[void](error.Invalid, "SVG: неизвестный цвет")
+
+proc parseColor*(a: Allocator, text: string): !array[4, float32] {.propagate.} =
+  var current: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+  return parseColorCore(a, text.bytes(), current)
+
+proc parseColorWith*(a: Allocator, text: string, current: array[4, float32]): !array[4, float32] {.propagate.} =
+  return parseColorCore(a, text.bytes(), current)
+
+proc parseColorSlice*(a: Allocator, sl: Slice[byte]): !array[4, float32] {.propagate.} =
+  var current: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+  return parseColorCore(a, sl, current)
+
+proc parseColorSliceWith*(a: Allocator, sl: Slice[byte], current: array[4, float32]): !array[4, float32] {.propagate.} =
+  return parseColorCore(a, sl, current)
+
+proc transparentPaint*(a: Allocator): SvgPaint =
+  return SvgPaint(kind: spNone, spread: ssPad, alloc: a)
+
+proc solidPaint*(a: Allocator, r: float32, g: float32, b: float32, alpha: float32): SvgPaint =
+  let col: array[4, float32] = [r, g, b, alpha]
+  return SvgPaint(kind: spSolid, color: col, spread: ssPad, alloc: a)
+
+proc destroyPaint*(p: var SvgPaint): void =
+  if p.stops.len > 0:
+    p.stops.destroy()
+
+proc parsePaintCore(a: Allocator, tokenIn: Slice[byte], current: array[4, float32]): !SvgPaint {.propagate.} =
+  let token = sliceTrim(tokenIn)
+  if token.len == 0:
+    fail[void](error.Invalid, "SVG: пустое значение краски")
+  if sliceEqLitLower(token, "none"):
+    return transparentPaint(a)
+  if sliceStartsLit(token, "url("):
+    return transparentPaint(a)
+  let rgba = parseColorCore(a, token, current)
+  return solidPaint(a, rgba[0], rgba[1], rgba[2], rgba[3])
+
+proc parsePaintWith*(a: Allocator, text: string, current: array[4, float32]): !SvgPaint {.propagate.} =
+  return parsePaintCore(a, text.bytes(), current)
+
+proc parsePaintSliceWith*(a: Allocator, sl: Slice[byte], current: array[4, float32]): !SvgPaint {.propagate.} =
+  return parsePaintCore(a, sl, current)
+
+proc parsePaint*(a: Allocator, text: string): !SvgPaint {.propagate.} =
+  var current: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+  return parsePaintCore(a, text.bytes(), current)
+
+proc parsePaintSlice*(a: Allocator, sl: Slice[byte]): !SvgPaint {.propagate.} =
+  var current: array[4, float32] = [0.0, 0.0, 0.0, 1.0]
+  return parsePaintCore(a, sl, current)
+
+proc describeSolid(a: Allocator, p: SvgPaint): !string {.propagate.} =
+  let s0 = formatFloat32(a, p.color[0])
+  defer: s0.destroy()
+  let s1 = formatFloat32(a, p.color[1])
+  defer: s1.destroy()
+  let s2 = formatFloat32(a, p.color[2])
+  defer: s2.destroy()
+  let s3 = formatFloat32(a, p.color[3])
+  defer: s3.destroy()
+  let t1 = concat(a, "rgba(", s0)
+  defer: t1.destroy()
+  let t2 = concat(a, t1, ", ")
+  defer: t2.destroy()
+  let t3 = concat(a, t2, s1)
+  defer: t3.destroy()
+  let t4 = concat(a, t3, ", ")
+  defer: t4.destroy()
+  let t5 = concat(a, t4, s2)
+  defer: t5.destroy()
+  let t6 = concat(a, t5, ", ")
+  defer: t6.destroy()
+  let t7 = concat(a, t6, s3)
+  defer: t7.destroy()
+  return concat(a, t7, ")")
+
+proc describeStops(a: Allocator, prefix: string, p: SvgPaint): !string {.propagate.} =
+  let cnt = formatIntLocal(a, p.stops.len)
+  defer: cnt.destroy()
+  let t1 = concat(a, prefix, cnt)
+  defer: t1.destroy()
+  return concat(a, t1, " стопов)")
+
+proc describePaint*(a: Allocator, p: SvgPaint): !string {.propagate.} =
+  if p.kind == spNone:
+    return "none"
+  if p.kind == spSolid:
+    return describeSolid(a, p)
+  if p.kind == spLinear:
+    return describeStops(a, "linear(", p)
+  return describeStops(a, "radial(", p)

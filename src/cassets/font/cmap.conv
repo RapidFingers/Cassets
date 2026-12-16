@@ -1,0 +1,272 @@
+{.profile: system.}
+
+# Таблица cmap: код символа -> индекс глифа.
+#
+# Поддерживаются форматы 0, 4, 6 и 12. Выбор подтаблицы — по оценке
+# покрытия (формат 12 важнее формата 4, Windows (3,10) важнее (3,1)).
+#
+# Адаптация: lookup возвращает int без ошибок (0 — глифа нет); чтения
+# внутри поиска проверяют границы и при обрезе возвращают 0 вместо отказа,
+# тогда как loadCmap проверяет заголовок таблицы и сообщает error.Invalid.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import cassets/base/binary as binary
+import cassets/base/errors as errors
+import cassets/font/sfnt as sfnt
+
+type
+  Cmap* = object
+    ## Выбранная подтаблица и всё нужное для поиска в ней.
+    format*: int
+    offset*: int
+      ## Абсолютное смещение подтаблицы в данных файла.
+    platform*, encoding*: int
+    symbol*: bool
+      ## Подтаблица (3,0) — «символьная»: коды сдвинуты в область 0xF000.
+
+const
+  Format0 = 0
+  Format4 = 4
+  Format6 = 6
+  Format12 = 12
+
+# ---------------------------------------------------------------------------
+# Безопасные чтения (для lookup без !T)
+# ---------------------------------------------------------------------------
+
+proc dataLen(s: ptr sfnt.Sfnt): int =
+  return s.data.len
+
+proc safeU8(s: ptr sfnt.Sfnt, offset: int): int =
+  if offset < 0 or offset >= s.data.len:
+    return 0
+  let b = s.data.bytes()
+  return int(b.at(offset))
+
+proc safeU16(s: ptr sfnt.Sfnt, offset: int): int =
+  if offset < 0 or offset + 2 > s.data.len:
+    return 0
+  let b = s.data.bytes()
+  return int(b.at(offset)) * 256 + int(b.at(offset + 1))
+
+proc safeI16(s: ptr sfnt.Sfnt, offset: int): int =
+  let v = safeU16(s, offset)
+  if v >= 32768:
+    return v - 65536
+  return v
+
+proc safeU32(s: ptr sfnt.Sfnt, offset: int): uint32 =
+  if offset < 0 or offset + 4 > s.data.len:
+    return uint32(0)
+  let b = s.data.bytes()
+  let v = int(b.at(offset)) * 16777216 + int(b.at(offset + 1)) * 65536 + int(b.at(offset + 2)) * 256 + int(b.at(offset + 3))
+  return uint32(v)
+
+# ---------------------------------------------------------------------------
+# Выбор подтаблицы
+# ---------------------------------------------------------------------------
+
+proc scoreOf(platform: int, encoding: int, format: int): int =
+  ## Насколько подтаблица пригодна для Unicode-текста.
+  if platform == 3:
+    if encoding == 10:
+      var s = 100
+      if format == Format12:
+        s = s + 20
+      return s
+    if encoding == 1:
+      var s = 80
+      if format == Format4:
+        s = s + 10
+      return s
+    if encoding == 0:
+      var s = 60
+      if format == Format4:
+        s = s + 10
+      return s
+    return 40
+  if platform == 0:
+    var s = 90
+    if format == Format12:
+      s = s + 20
+    elif format == Format4:
+      s = s + 10
+    return s
+  if platform == 1:
+    return 20
+  return 10
+
+proc supports(format: int): bool =
+  ## Умеем ли читать подтаблицу такого формата.
+  return format == Format0 or format == Format4 or format == Format6 or format == Format12
+
+proc loadCmap*(a: Allocator, s: ptr sfnt.Sfnt): !Cmap {.propagate.} =
+  ## Находит лучшую подтаблицу cmap.
+  ## Если ни одна подтаблица не поддерживается — отказ error.Invalid.
+  let r = s.reader
+  let base = sfnt.tableStart(s, "cmap")
+  let numTables = sfnt.readU16(r, base + 2, "число подтаблиц cmap")
+  if numTables <= 0 or numTables > 256:
+    return fail[Cmap](error.Invalid, "cmap повреждён: неправдоподобное число подтаблиц")
+
+  var bestScore = 0 - 1
+  var best = Cmap(format: 0, offset: 0, platform: 0, encoding: 0, symbol: false)
+  var found = false
+  var i = 0
+  while i < numTables:
+    let rec = base + 4 + i * 8
+    let platform = sfnt.readU16(r, rec, "платформа cmap")
+    let encoding = sfnt.readU16(r, rec + 2, "кодировка cmap")
+    let relative = sfnt.readU32(r, rec + 4, "смещение подтаблицы cmap")
+    let offset = base + relative
+    var consider = false
+    if relative > 0 and offset + 2 <= s.data.len:
+      let format = sfnt.readU16(r, offset, "формат подтаблицы cmap")
+      if supports(format):
+        let score = scoreOf(platform, encoding, format)
+        if (not found) or score > bestScore:
+          found = true
+          bestScore = score
+          best = Cmap(format: format, offset: offset, platform: platform, encoding: encoding, symbol: platform == 3 and encoding == 0)
+    i = i + 1
+  if not found:
+    return fail[Cmap](error.Invalid, "cmap не содержит подтаблицы поддерживаемого формата (0, 4, 6 или 12)")
+  return best
+
+# ---------------------------------------------------------------------------
+# Поиск глифа
+# ---------------------------------------------------------------------------
+
+proc wrapMod(v: int): int =
+  var m = v % 65536
+  if m < 0:
+    m = m + 65536
+  return m
+
+proc lookup4(s: ptr sfnt.Sfnt, offset: int, cp: uint16): int =
+  ## Формат 4: сегменты с дельтой и массивом индексов.
+  let segCountX2 = safeU16(s, offset + 6)
+  if segCountX2 % 2 != 0 or segCountX2 <= 0 or segCountX2 > 8192:
+    return 0
+  let segCount = segCountX2 / 2
+  let endCodes = offset + 14
+  let startCodes = endCodes + segCountX2 + 2
+  let idDeltas = startCodes + segCountX2
+  let idRangeOffsets = idDeltas + segCountX2
+
+  var lo = 0
+  var hi = segCount - 1
+  var seg = 0 - 1
+  while lo <= hi:
+    let mid = (lo + hi) / 2
+    let endCode = safeU16(s, endCodes + mid * 2)
+    let cpInt = int(cp)
+    if cpInt > endCode:
+      lo = mid + 1
+    elif cpInt < safeU16(s, startCodes + mid * 2):
+      hi = mid - 1
+    else:
+      seg = mid
+      break
+  if seg < 0:
+    return 0
+
+  let startCode = safeU16(s, startCodes + seg * 2)
+  let idDelta = safeI16(s, idDeltas + seg * 2)
+  let rangeOffsetAt = idRangeOffsets + seg * 2
+  let rangeOffset = safeU16(s, rangeOffsetAt)
+  if rangeOffset == 0:
+    return wrapMod(int(cp) + idDelta)
+
+  let glyphAt = rangeOffsetAt + rangeOffset + (int(cp) - startCode) * 2
+  if glyphAt < 0 or glyphAt + 2 > s.data.len:
+    return 0
+  let raw = safeU16(s, glyphAt)
+  if raw == 0:
+    return 0
+  return wrapMod(raw + idDelta)
+
+proc lookup12(s: ptr sfnt.Sfnt, offset: int, cp: uint32): int =
+  ## Формат 12: группы (начало, конец, первый глиф) по всему Unicode.
+  let nGroups = int(safeU32(s, offset + 12))
+  if nGroups <= 0 or nGroups > 100000:
+    return 0
+  let groups = offset + 16
+  var lo = 0
+  var hi = nGroups - 1
+  while lo <= hi:
+    let mid = (lo + hi) / 2
+    let at = groups + mid * 12
+    let startChar = safeU32(s, at)
+    let endChar = safeU32(s, at + 4)
+    if cp < startChar:
+      hi = mid - 1
+    elif cp > endChar:
+      lo = mid + 1
+    else:
+      let firstGlyph = safeU32(s, at + 8)
+      let glyph = uint64(firstGlyph) + uint64(cp - startChar)
+      if glyph > uint64(65535):
+        return 0
+      return int(glyph)
+  return 0
+
+proc lookup6(s: ptr sfnt.Sfnt, offset: int, cp: uint16): int =
+  ## Формат 6: плотный массив индексов для непрерывного диапазона.
+  let firstCode = safeU16(s, offset + 6)
+  let entryCount = safeU16(s, offset + 8)
+  if int(cp) < firstCode or int(cp) >= firstCode + entryCount:
+    return 0
+  let at = offset + 10 + (int(cp) - firstCode) * 2
+  if at + 2 > s.data.len:
+    return 0
+  return safeU16(s, at)
+
+proc lookup0(s: ptr sfnt.Sfnt, offset: int, cp: uint16): int =
+  ## Формат 0: 256 байт индексов.
+  if int(cp) > 255:
+    return 0
+  let at = offset + 6 + int(cp)
+  if at >= s.data.len:
+    return 0
+  return safeU8(s, at)
+
+proc lookup*(cmap: Cmap, s: ptr sfnt.Sfnt, rune: uint32): int =
+  ## Индекс глифа для кода символа; 0 — глиф отсутствует (.notdef).
+  var cp = rune
+  if cmap.symbol:
+    if cp < uint32(256):
+      cp = uint32(0xF000) + cp
+  if cmap.format == Format4:
+    if cp > uint32(65535):
+      return 0
+    return lookup4(s, cmap.offset, uint16(cp))
+  if cmap.format == Format12:
+    return lookup12(s, cmap.offset, cp)
+  if cmap.format == Format6:
+    if cp > uint32(65535):
+      return 0
+    return lookup6(s, cmap.offset, uint16(cp))
+  if cmap.format == Format0:
+    return lookup0(s, cmap.offset, uint16(cp % uint32(256)))
+  return 0
+
+proc describe*(a: Allocator, cmap: Cmap): !string {.propagate.} =
+  ## Формат и платформа подтаблицы — для отладочного вывода.
+  let f = sfnt.fmtInt(a, cmap.format)
+  defer: f.destroy()
+  let p = sfnt.fmtInt(a, cmap.platform)
+  defer: p.destroy()
+  let e = sfnt.fmtInt(a, cmap.encoding)
+  defer: e.destroy()
+  var acc = concat(a, "cmap(формат ", f)
+  errdefer: acc.destroy()
+  sfnt.appendStr(acc, a, ", платформа ")
+  sfnt.appendStr(acc, a, p)
+  sfnt.appendStr(acc, a, ", кодировка ")
+  sfnt.appendStr(acc, a, e)
+  sfnt.appendStr(acc, a, ")")
+  return acc

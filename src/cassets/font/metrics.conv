@@ -1,0 +1,288 @@
+{.profile: system.}
+
+# Метрики шрифта и глифов: head, maxp, hhea, hmtx, OS/2, name.
+# Метрики шрифта библиотеки Cassets на Convulsions.
+#
+# Метрики хранятся в единицах шрифта и переводятся в пиксели при рисовании.
+# Адаптация: tuple из loadHorizontalMetrics заменён объектом HorizontalMetrics;
+# функция создания Seq принимает Allocator первым параметром.
+
+import core/mem
+import core/string
+import core/slice
+import core/seq
+import cassets/base/binary as binary
+import cassets/base/errors as errors
+import cassets/font/sfnt as sfnt
+
+type
+  FontMetrics* = object
+    ## Метрики шрифта в единицах шрифта.
+    unitsPerEm*: int
+    ascender*, descender*, lineGap*: int
+      ## Из hhea: верх и низ строки, межстрочный просвет.
+    typoAscender*, typoDescender*, typoLineGap*: int
+      ## Из OS/2: «типографские» метрики.
+    winAscent*, winDescent*: int
+      ## Из OS/2: границы рамки строки Windows.
+    xMin*, yMin*, xMax*, yMax*: int
+      ## Габарит всех глифов из head.
+    capHeight*, xHeight*: int
+      ## Из OS/2, если есть; иначе 0.
+    hasTypoMetrics*: bool
+    hasOs2*: bool
+
+  GlyphMetrics* = object
+    ## Метрики одного глифа в единицах шрифта.
+    advance*: int
+      ## Насколько курсор сдвигается после глифа.
+    leftSideBearing*: int
+      ## Смещение контура относительно позиции пера.
+
+  HorizontalMetrics* = object
+    ## Развёрнутая hmtx (замена tuple).
+    advances*: Seq[int]
+    bearings*: Seq[int]
+
+# ---------------------------------------------------------------------------
+# Основные таблицы
+# ---------------------------------------------------------------------------
+
+proc loadMetrics*(s: ptr sfnt.Sfnt): !FontMetrics {.propagate.} =
+  ## Читает head, hhea и (если есть) OS/2.
+  let r = s.reader
+  let head = sfnt.tableStart(s, "head")
+  let hhea = sfnt.tableStart(s, "hhea")
+
+  var m = FontMetrics()
+  m.unitsPerEm = sfnt.readU16(r, head + 18, "unitsPerEm")
+  if m.unitsPerEm <= 0:
+    return fail[FontMetrics](error.Invalid, "head повреждён: unitsPerEm равно нулю")
+  m.xMin = sfnt.readI16(r, head + 36, "xMin")
+  m.yMin = sfnt.readI16(r, head + 38, "yMin")
+  m.xMax = sfnt.readI16(r, head + 40, "xMax")
+  m.yMax = sfnt.readI16(r, head + 42, "yMax")
+
+  m.ascender = sfnt.readI16(r, hhea + 4, "ascender")
+  m.descender = sfnt.readI16(r, hhea + 6, "descender")
+  m.lineGap = sfnt.readI16(r, hhea + 8, "lineGap")
+
+  if not sfnt.hasTable(s, "OS/2"):
+    m.hasTypoMetrics = false
+    return m
+
+  m.hasOs2 = true
+  let os2 = sfnt.tableStart(s, "OS/2")
+  let length = sfnt.tableLen(s, "OS/2")
+  if 68 + 10 <= length:
+    m.typoAscender = sfnt.readI16(r, os2 + 68, "sTypoAscender")
+    m.typoDescender = sfnt.readI16(r, os2 + 70, "sTypoDescender")
+    m.typoLineGap = sfnt.readI16(r, os2 + 72, "sTypoLineGap")
+    m.winAscent = sfnt.readU16(r, os2 + 74, "usWinAscent")
+    m.winDescent = sfnt.readU16(r, os2 + 76, "usWinDescent")
+  if 86 + 4 <= length:
+    m.xHeight = sfnt.readI16(r, os2 + 86, "sxHeight")
+    m.capHeight = sfnt.readI16(r, os2 + 88, "sCapHeight")
+  m.hasTypoMetrics = m.typoAscender > 0 and m.typoDescender < 0
+  return m
+
+proc glyphCount*(s: ptr sfnt.Sfnt): !int {.propagate.} =
+  ## Число глифов в шрифте из maxp.
+  let maxp = sfnt.tableStart(s, "maxp")
+  return sfnt.readU16(s.reader, maxp + 4, "numGlyphs")
+
+proc ascentPx*(metrics: FontMetrics, sizePx: float32): float32 =
+  ## Верх строки в пикселях.
+  return float32(metrics.ascender) * sizePx / float32(metrics.unitsPerEm)
+
+proc descentPx*(metrics: FontMetrics, sizePx: float32): float32 =
+  ## Низ строки в пикселях (положительное число).
+  return (0.0 - float32(metrics.descender)) * sizePx / float32(metrics.unitsPerEm)
+
+proc lineHeightPx*(metrics: FontMetrics, sizePx: float32): float32 =
+  ## Расстояние между базовыми линиями соседних строк в пикселях.
+  let span = float32(metrics.ascender - metrics.descender + metrics.lineGap)
+  var v = span * sizePx / float32(metrics.unitsPerEm)
+  if v < 1.0:
+    v = 1.0
+  return v
+
+# ---------------------------------------------------------------------------
+# Горизонтальные метрики
+# ---------------------------------------------------------------------------
+
+proc loadHorizontalMetrics*(a: Allocator, s: ptr sfnt.Sfnt): !HorizontalMetrics {.propagate.} =
+  ## Разворачивает hmtx в два массива по числу глифов.
+  let r = s.reader
+  let count = glyphCount(s)
+  let hhea = sfnt.tableStart(s, "hhea")
+  let numLong = sfnt.readU16(r, hhea + 34, "numberOfHMetrics")
+  let hmtx = sfnt.tableStart(s, "hmtx")
+  let hmtxLen = sfnt.tableLen(s, "hmtx")
+  var advances = newSeq[int](a, count)
+  errdefer: advances.destroy()
+  var bearings = newSeq[int](a, count)
+  errdefer: bearings.destroy()
+  if numLong <= 0 or count <= 0:
+    return HorizontalMetrics(advances: advances, bearings: bearings)
+  var lastAdvance = 0
+  var i = 0
+  while i < count:
+    if i < numLong:
+      let at = hmtx + i * 4
+      if at + 4 > hmtx + hmtxLen:
+        break
+      lastAdvance = sfnt.readU16(r, at, "advanceWidth")
+      bearings.set(i, sfnt.readI16(r, at + 2, "leftSideBearing"))
+    else:
+      let at = hmtx + numLong * 4 + (i - numLong) * 2
+      if at + 2 <= hmtx + hmtxLen:
+        bearings.set(i, sfnt.readI16(r, at, "leftSideBearing"))
+    advances.set(i, lastAdvance)
+    i = i + 1
+  return HorizontalMetrics(advances: advances, bearings: bearings)
+
+proc glyphMetrics*(s: ptr sfnt.Sfnt, glyphId: int): !GlyphMetrics {.propagate.} =
+  ## Метрики одного глифа напрямую из hmtx (advance + leftSideBearing).
+  var out = GlyphMetrics()
+  let count = glyphCount(s)
+  if glyphId < 0 or glyphId >= count:
+    return out
+  let r = s.reader
+  let hhea = sfnt.tableStart(s, "hhea")
+  let numLong = sfnt.readU16(r, hhea + 34, "numberOfHMetrics")
+  if numLong <= 0:
+    return out
+  let hmtx = sfnt.tableStart(s, "hmtx")
+  let hmtxLen = sfnt.tableLen(s, "hmtx")
+  if glyphId < numLong:
+    let at = hmtx + glyphId * 4
+    if at + 4 <= hmtx + hmtxLen:
+      out.advance = sfnt.readU16(r, at, "advanceWidth")
+      out.leftSideBearing = sfnt.readI16(r, at + 2, "leftSideBearing")
+    return out
+  let lastAt = hmtx + (numLong - 1) * 4
+  if lastAt + 4 <= hmtx + hmtxLen:
+    out.advance = sfnt.readU16(r, lastAt, "advanceWidth")
+  let at = hmtx + numLong * 4 + (glyphId - numLong) * 2
+  if at + 2 <= hmtx + hmtxLen:
+    out.leftSideBearing = sfnt.readI16(r, at, "leftSideBearing")
+  return out
+
+# ---------------------------------------------------------------------------
+# Названия
+# ---------------------------------------------------------------------------
+
+proc utf16beToUtf8(a: Allocator, data: string, offset: int, units: int): !string {.propagate.} =
+  ## Строка name-таблицы из UTF-16BE в UTF-8.
+  var out = newSeq[byte](a, 0)
+  defer: out.destroy()
+  let b = data.bytes()
+  var i = 0
+  while i < units:
+    let pos = offset + i * 2
+    if pos + 2 > data.len:
+      break
+    var cp = int(b.at(pos)) * 256 + int(b.at(pos + 1))
+    i = i + 1
+    if cp >= 55296 and cp <= 56319 and i < units:
+      let lowAt = offset + i * 2
+      if lowAt + 2 <= data.len:
+        let low = int(b.at(lowAt)) * 256 + int(b.at(lowAt + 1))
+        if low >= 56320 and low <= 57343:
+          cp = 65536 + (cp - 55296) * 1024 + (low - 56320)
+          i = i + 1
+    if cp < 128:
+      out.add(uint8(cp))
+    elif cp < 2048:
+      out.add(uint8(192 + cp / 64))
+      out.add(uint8(128 + cp % 64))
+    elif cp < 65536:
+      out.add(uint8(224 + cp / 4096))
+      out.add(uint8(128 + (cp / 64) % 64))
+      out.add(uint8(128 + cp % 64))
+    else:
+      out.add(uint8(240 + cp / 262144))
+      out.add(uint8(128 + (cp / 4096) % 64))
+      out.add(uint8(128 + (cp / 64) % 64))
+      out.add(uint8(128 + cp % 64))
+  let sl = out.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc macNameToUtf8(a: Allocator, data: string, offset: int, length: int): !string {.propagate.} =
+  ## Строка name-таблицы платформы Macintosh: байты, не-ASCII -> '?'.
+  var out = newSeq[byte](a, 0)
+  defer: out.destroy()
+  let b = data.bytes()
+  var k = 0
+  while k < length:
+    let ch = int(b.at(offset + k))
+    if ch < 128:
+      out.add(uint8(ch))
+    else:
+      out.add(uint8(63))
+    k = k + 1
+  let sl = out.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc readName*(a: Allocator, s: ptr sfnt.Sfnt, nameId: int): !string {.propagate.} =
+  ## Строка из таблицы name. При проблеме возвращается пустая строка.
+  if not sfnt.hasTable(s, "name"):
+    return ""
+  let r = s.reader
+  let base = sfnt.tableStart(s, "name")
+  let nameLen = sfnt.tableLen(s, "name")
+  if nameLen < 6:
+    return ""
+  let count = sfnt.readU16(r, base + 2, "число записей name")
+  let storage = base + sfnt.readU16(r, base + 4, "начало строк name")
+  var fallback = ""
+  var limit = count
+  if limit > 256:
+    limit = 256
+  var i = 0
+  while i < limit:
+    let at = base + 6 + i * 12
+    if at + 12 > base + nameLen:
+      break
+    let platform = sfnt.readU16(r, at, "платформа name")
+    let encoding = sfnt.readU16(r, at + 2, "кодировка name")
+    let language = sfnt.readU16(r, at + 4, "язык name")
+    let id = sfnt.readU16(r, at + 6, "идентификатор name")
+    let length = sfnt.readU16(r, at + 8, "длина name")
+    let offset = sfnt.readU16(r, at + 10, "смещение name")
+    i = i + 1
+    if id != nameId or length == 0:
+      continue
+    let textAt = storage + offset
+    if textAt < 0 or textAt + length > base + nameLen:
+      continue
+    let wide = platform == 3 or (platform == 0 and encoding != 0)
+    var value = ""
+    if wide:
+      value = utf16beToUtf8(a, s.data, textAt, length / 2)
+    elif platform == 1:
+      value = macNameToUtf8(a, s.data, textAt, length)
+    if value.len == 0:
+      value.destroy()
+      continue
+    if language == 1033 or language == 0:
+      fallback.destroy()
+      return value
+    if fallback.len == 0:
+      fallback = value
+    else:
+      value.destroy()
+  return fallback
+
+proc familyName*(a: Allocator, s: ptr sfnt.Sfnt): !string {.propagate.} =
+  ## Название семейства (name ID 1).
+  return readName(a, s, 1)
+
+proc styleName*(a: Allocator, s: ptr sfnt.Sfnt): !string {.propagate.} =
+  ## Название начертания (name ID 2).
+  return readName(a, s, 2)
+
+proc fullName*(a: Allocator, s: ptr sfnt.Sfnt): !string {.propagate.} =
+  ## Полное название (name ID 4).
+  return readName(a, s, 4)

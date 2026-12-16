@@ -1,0 +1,459 @@
+{.profile: system.}
+
+# Преобразования SVG: transform, viewBox и preserveAspectRatio.
+#
+# Отличия:
+#   * нет параметров по умолчанию и перегрузок: parseNumber(text) идёт без
+#     параметра what; parseLength(text, pos, percentOf); parseLengthValue(text,
+#     percentOf); parseOptionalNumber(text, fallback); parseNumberList(a, text)
+#     и parseNumberListSlice(a, slice) для внутреннего использования.
+#   * describe -> describeAffine (уникальное имя).
+
+import core/mem
+import core/seq
+import core/slice
+import core/string
+import cassets/svg/geometry
+import cassets/svg/color
+
+const
+  UnitsPerInch*: float32 = 96.0
+  UnitsPerPoint*: float32 = 1.3333333333333333
+  UnitsPerMm*: float32 = 3.779527559055118
+  PiValue: float32 = 3.141592653589793
+
+type
+  AlignKind* = enum
+    akNone
+    akMin
+    akMid
+    akMax
+
+  PreserveAspectRatio* = object
+    xAlign*, yAlign*: AlignKind
+    slice*: bool
+    valid*: bool
+
+proc isSpaceByte(b: byte): bool =
+  return b == ' ' or b == '\t' or b == '\r' or b == '\n'
+
+proc lowerByte(b: byte): byte =
+  if b >= 'A' and b <= 'Z':
+    return byte(int(b) + 32)
+  return b
+
+proc sliceEqLitLower(sl: Slice[byte], lit: string): bool =
+  let lb = lit.bytes()
+  if sl.len != lb.len:
+    return false
+  var i = 0
+  while i < sl.len:
+    if lowerByte(sl.at(i)) != lb.at(i):
+      return false
+    i = i + 1
+  return true
+
+proc skipSeparatorsSlice(tb: Slice[byte], pos: var int): void =
+  while pos < tb.len:
+    let b = tb.at(pos)
+    if b == ' ' or b == '\t' or b == '\r' or b == '\n' or b == ',':
+      pos = pos + 1
+    else:
+      break
+
+proc parseLengthSlice(tb: Slice[byte], pos: var int, percentOf: float32): !float32 {.propagate.} =
+  let start = pos
+  if pos < tb.len:
+    let b = tb.at(pos)
+    if b == '+' or b == '-':
+      pos = pos + 1
+  var digits = 0
+  while pos < tb.len:
+    let b = tb.at(pos)
+    if b < '0' or b > '9':
+      break
+    pos = pos + 1
+    digits = digits + 1
+  var dotFound = false
+  if pos < tb.len:
+    if tb.at(pos) == '.':
+      dotFound = true
+  if dotFound:
+    pos = pos + 1
+    while pos < tb.len:
+      let b = tb.at(pos)
+      if b < '0' or b > '9':
+        break
+      pos = pos + 1
+      digits = digits + 1
+  if digits == 0:
+    fail[void](error.Invalid, "SVG: ожидалось число")
+  var expFound = false
+  if pos < tb.len:
+    let eb = tb.at(pos)
+    if eb == 'e' or eb == 'E':
+      expFound = true
+  if expFound:
+    let save = pos
+    pos = pos + 1
+    if pos < tb.len:
+      let b = tb.at(pos)
+      if b == '+' or b == '-':
+        pos = pos + 1
+    var expDigits = 0
+    while pos < tb.len:
+      let b = tb.at(pos)
+      if b < '0' or b > '9':
+        break
+      pos = pos + 1
+      expDigits = expDigits + 1
+    if expDigits == 0:
+      pos = save
+  let number = parseFloatSlice(tb.sub(start, pos - start))
+  let unitStart = pos
+  while pos < tb.len:
+    let b = tb.at(pos)
+    if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '%':
+      pos = pos + 1
+    else:
+      break
+  let unit = tb.sub(unitStart, pos - unitStart)
+  if unit.len == 0 or sliceEqLitLower(unit, "px"):
+    return number
+  if sliceEqLitLower(unit, "pt"):
+    return number * UnitsPerPoint
+  if sliceEqLitLower(unit, "pc"):
+    return number * UnitsPerPoint * float32(12.0)
+  if sliceEqLitLower(unit, "in"):
+    return number * UnitsPerInch
+  if sliceEqLitLower(unit, "mm"):
+    return number * UnitsPerMm
+  if sliceEqLitLower(unit, "cm"):
+    return number * UnitsPerMm * float32(10.0)
+  if sliceEqLitLower(unit, "em"):
+    return number * float32(16.0)
+  if sliceEqLitLower(unit, "ex"):
+    return number * float32(8.0)
+  if sliceEqLitLower(unit, "%"):
+    if percentOf <= float32(0.0):
+      fail[void](error.Invalid, "SVG: проценты недопустимы")
+    return number * percentOf / float32(100.0)
+  fail[void](error.Invalid, "SVG: неизвестная единица")
+
+proc parseLength*(text: string, pos: var int, percentOf: float32): !float32 {.propagate.} =
+  let tb = text.bytes()
+  return parseLengthSlice(tb, pos, percentOf)
+
+proc parseNumber*(text: string): !float32 {.propagate.} =
+  let tb = text.bytes()
+  var pos = 0
+  let v = parseLengthSlice(tb, pos, float32(0.0))
+  skipSeparatorsSlice(tb, pos)
+  if pos < tb.len:
+    fail[void](error.Invalid, "SVG: лишние данные в числе")
+  return v
+
+proc parseLengthValue*(text: string, percentOf: float32): !float32 {.propagate.} =
+  let tb = text.bytes()
+  var pos = 0
+  let v = parseLengthSlice(tb, pos, percentOf)
+  skipSeparatorsSlice(tb, pos)
+  if pos < tb.len:
+    fail[void](error.Invalid, "SVG: лишние данные в длине")
+  return v
+
+proc parseNumberListSlice*(a: Allocator, tb: Slice[byte]): !Seq[float32] {.propagate.} =
+  var out = newSeq[float32](a, 0)
+  errdefer: out.destroy()
+  var pos = 0
+  while true:
+    skipSeparatorsSlice(tb, pos)
+    if pos >= tb.len:
+      break
+    let v = parseLengthSlice(tb, pos, float32(0.0))
+    out.add(v)
+  return out
+
+proc parseNumberList*(a: Allocator, text: string): !Seq[float32] {.propagate.} =
+  let tb = text.bytes()
+  return parseNumberListSlice(a, tb)
+
+proc parseOptionalNumber*(text: string, fallback: float32): !float32 {.propagate.} =
+  let sl = trim(text)
+  if sl.len == 0:
+    return fallback
+  return parseNumber(text)
+
+proc parseLengthValueSlice*(sl: Slice[byte], percentOf: float32): !float32 {.propagate.} =
+  var pos = 0
+  let v = parseLengthSlice(sl, pos, percentOf)
+  skipSeparatorsSlice(sl, pos)
+  if pos < sl.len:
+    fail[void](error.Invalid, "SVG: лишние данные в длине")
+  return v
+
+proc parseNumberSlice*(sl: Slice[byte]): !float32 {.propagate.} =
+  var pos = 0
+  let v = parseLengthSlice(sl, pos, float32(0.0))
+  skipSeparatorsSlice(sl, pos)
+  if pos < sl.len:
+    fail[void](error.Invalid, "SVG: лишние данные в числе")
+  return v
+
+proc sliceTrim(ts: Slice[byte]): Slice[byte] =
+  var s = 0
+  while s < ts.len:
+    if not isSpaceByte(ts.at(s)):
+      break
+    s = s + 1
+  var e = ts.len
+  while e > s:
+    if not isSpaceByte(ts.at(e - 1)):
+      break
+    e = e - 1
+  if e <= s:
+    return ts.sub(0, 0)
+  return ts.sub(s, e - s)
+
+proc parseOptionalNumberSlice*(sl: Slice[byte], fallback: float32): !float32 {.propagate.} =
+  let ts = sliceTrim(sl)
+  if ts.len == 0:
+    return fallback
+  var pos = 0
+  let v = parseLengthSlice(ts, pos, float32(0.0))
+  skipSeparatorsSlice(ts, pos)
+  if pos < ts.len:
+    fail[void](error.Invalid, "SVG: лишние данные в числе")
+  return v
+
+proc parseTransform*(text: string): !SvgAffine {.propagate.} =
+  var result = identity()
+  let head = trim(text)
+  if head.len == 0:
+    return result
+  let tb = text.bytes()
+  var pos = 0
+  while true:
+    skipSeparatorsSlice(tb, pos)
+    if pos >= tb.len:
+      break
+    let nameStart = pos
+    while pos < tb.len:
+      let b = tb.at(pos)
+      if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z'):
+        pos = pos + 1
+      else:
+        break
+    if pos == nameStart:
+      fail[void](error.Invalid, "SVG: transform: ожидалось имя операции")
+    let name = tb.sub(nameStart, pos - nameStart)
+    skipSeparatorsSlice(tb, pos)
+    var noParen = false
+    if pos >= tb.len:
+      noParen = true
+    else:
+      if tb.at(pos) != '(':
+        noParen = true
+    if noParen:
+      fail[void](error.Invalid, "SVG: transform: у операции нет аргументов")
+    pos = pos + 1
+    var close = 0 - 1
+    var k = pos
+    while k < tb.len:
+      if tb.at(k) == ')':
+        close = k
+        break
+      k = k + 1
+    if close < 0:
+      fail[void](error.Invalid, "SVG: transform: не закрыта скобка")
+    let body = tb.sub(pos, close - pos)
+    pos = close + 1
+    var args: array[8, float32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var argCount = 0
+    var bpos = 0
+    while true:
+      skipSeparatorsSlice(body, bpos)
+      if bpos >= body.len:
+        break
+      if argCount >= 8:
+        fail[void](error.Invalid, "SVG: transform: слишком много аргументов")
+      let v = parseLengthSlice(body, bpos, float32(0.0))
+      args[argCount] = v
+      argCount = argCount + 1
+    if sliceEqLitLower(name, "matrix"):
+      if argCount != 6:
+        fail[void](error.Invalid, "SVG: transform: matrix ждёт 6 чисел")
+      let m = matrix(args[0], args[1], args[2], args[3], args[4], args[5])
+      result = mul(result, m)
+    elif sliceEqLitLower(name, "translate"):
+      if argCount < 1 or argCount > 2:
+        fail[void](error.Invalid, "SVG: transform: translate ждёт 1 или 2 числа")
+      let tx = args[0]
+      var ty = float32(0.0)
+      if argCount > 1:
+        ty = args[1]
+      result = mul(result, translate(tx, ty))
+    elif sliceEqLitLower(name, "scale"):
+      if argCount < 1 or argCount > 2:
+        fail[void](error.Invalid, "SVG: transform: scale ждёт 1 или 2 числа")
+      let sx = args[0]
+      var sy = sx
+      if argCount > 1:
+        sy = args[1]
+      result = mul(result, scale(sx, sy))
+    elif sliceEqLitLower(name, "rotate"):
+      if argCount != 1 and argCount != 3:
+        fail[void](error.Invalid, "SVG: transform: rotate ждёт 1 или 3 числа")
+      let degrees = args[0]
+      let radians = degrees * PiValue / float32(180.0)
+      if argCount == 3:
+        let cx = args[1]
+        let cy = args[2]
+        result = mul(result, translate(cx, cy))
+        result = mul(result, rotate(radians))
+        result = mul(result, translate(float32(0.0) - cx, float32(0.0) - cy))
+      else:
+        result = mul(result, rotate(radians))
+    elif sliceEqLitLower(name, "skewx"):
+      if argCount != 1:
+        fail[void](error.Invalid, "SVG: transform: skewX ждёт 1 число")
+      result = mul(result, skewX(args[0] * PiValue / float32(180.0)))
+    elif sliceEqLitLower(name, "skewy"):
+      if argCount != 1:
+        fail[void](error.Invalid, "SVG: transform: skewY ждёт 1 число")
+      result = mul(result, skewY(args[0] * PiValue / float32(180.0)))
+    else:
+      fail[void](error.Invalid, "SVG: transform: неизвестная операция")
+  return result
+
+proc defaultPreserveAspectRatio*(): PreserveAspectRatio =
+  return PreserveAspectRatio(xAlign: akMid, yAlign: akMid, slice: false, valid: true)
+
+proc alignKindOf(sl: Slice[byte]): AlignKind =
+  if sliceEqLitLower(sl, "min"):
+    return akMin
+  if sliceEqLitLower(sl, "mid"):
+    return akMid
+  if sliceEqLitLower(sl, "max"):
+    return akMax
+  return akNone
+
+proc parsePreserveAspectRatio*(text: string): PreserveAspectRatio =
+  var result = defaultPreserveAspectRatio()
+  let tb = text.bytes()
+  var pos = 0
+  while pos < tb.len:
+    if not isSpaceByte(tb.at(pos)):
+      break
+    pos = pos + 1
+  if pos >= tb.len:
+    return result
+  let firstStart = pos
+  while pos < tb.len:
+    if isSpaceByte(tb.at(pos)):
+      break
+    pos = pos + 1
+  let first = tb.sub(firstStart, pos - firstStart)
+  let align = first
+  if sliceEqLitLower(align, "none"):
+    result.xAlign = akNone
+    result.yAlign = akNone
+  else:
+    var yPos = 0 - 1
+    var i = 0
+    while i < align.len:
+      if lowerByte(align.at(i)) == 'y':
+        yPos = i
+        break
+      i = i + 1
+    if align.len >= 8 and yPos == 4:
+      result.xAlign = alignKindOf(align.sub(1, 3))
+      result.yAlign = alignKindOf(align.sub(5, 3))
+    else:
+      result.xAlign = akNone
+      result.yAlign = akNone
+  result.slice = false
+  while pos < tb.len:
+    if not isSpaceByte(tb.at(pos)):
+      break
+    pos = pos + 1
+  if pos < tb.len:
+    let modeStart = pos
+    while pos < tb.len:
+      if isSpaceByte(tb.at(pos)):
+        break
+      pos = pos + 1
+    let mode = tb.sub(modeStart, pos - modeStart)
+    if sliceEqLitLower(mode, "slice"):
+      result.slice = true
+    elif not sliceEqLitLower(mode, "meet"):
+      result.valid = false
+  return result
+
+proc alignOffset(align: AlignKind, spare: float32): float32 =
+  if align == akMin:
+    return float32(0.0)
+  if align == akMid:
+    return spare * float32(0.5)
+  if align == akMax:
+    return spare
+  return float32(0.0)
+
+proc viewBoxTransform*(viewBox: array[4, float32], par: PreserveAspectRatio, width: float32, height: float32): SvgAffine =
+  var result = identity()
+  let vbW = viewBox[2]
+  let vbH = viewBox[3]
+  if vbW <= float32(0.0) or vbH <= float32(0.0) or width <= float32(0.0) or height <= float32(0.0):
+    return result
+  var sx = width / vbW
+  var sy = height / vbH
+  if par.xAlign != akNone or par.yAlign != akNone:
+    var s = f32Min(sx, sy)
+    if par.slice:
+      s = f32Max(sx, sy)
+    sx = s
+    sy = s
+  var tx = float32(0.0) - viewBox[0] * sx
+  var ty = float32(0.0) - viewBox[1] * sy
+  if par.xAlign != akNone or par.yAlign != akNone:
+    tx = tx + alignOffset(par.xAlign, width - vbW * sx)
+    ty = ty + alignOffset(par.yAlign, height - vbH * sy)
+  result = matrix(sx, float32(0.0), float32(0.0), sy, tx, ty)
+  return result
+
+proc describeAffine*(a: Allocator, m: SvgAffine): !string {.propagate.} =
+  let s0 = formatFloat32(a, m.a)
+  defer: s0.destroy()
+  let s1 = formatFloat32(a, m.b)
+  defer: s1.destroy()
+  let s2 = formatFloat32(a, m.c)
+  defer: s2.destroy()
+  let s3 = formatFloat32(a, m.d)
+  defer: s3.destroy()
+  let s4 = formatFloat32(a, m.e)
+  defer: s4.destroy()
+  let s5 = formatFloat32(a, m.f)
+  defer: s5.destroy()
+  let t1 = concat(a, "matrix(", s0)
+  defer: t1.destroy()
+  let t2 = concat(a, t1, ", ")
+  defer: t2.destroy()
+  let t3 = concat(a, t2, s1)
+  defer: t3.destroy()
+  let t4 = concat(a, t3, ", ")
+  defer: t4.destroy()
+  let t5 = concat(a, t4, s2)
+  defer: t5.destroy()
+  let t6 = concat(a, t5, ", ")
+  defer: t6.destroy()
+  let t7 = concat(a, t6, s3)
+  defer: t7.destroy()
+  let t8 = concat(a, t7, ", ")
+  defer: t8.destroy()
+  let t9 = concat(a, t8, s4)
+  defer: t9.destroy()
+  let t10 = concat(a, t9, ", ")
+  defer: t10.destroy()
+  let t11 = concat(a, t10, s5)
+  defer: t11.destroy()
+  return concat(a, t11, ")")

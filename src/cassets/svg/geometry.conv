@@ -1,0 +1,367 @@
+{.profile: system.}
+
+# Геометрия SVG: точки, контуры и аффинное преобразование.
+#
+# Отличия от Nim-версии:
+#   * SvgPath — value-object с Seq внутри (ref object в языке нет);
+#     владелец освобождает destroyPath().
+#   * нет перегрузок: apply -> applyPoint / applyXY, bounds -> pathBounds /
+#     affineBounds, describe -> describePath.
+#   * ошибки выделения памяти возвращаются через !T.
+
+import core/mem
+import core/seq
+import core/slice
+import core/string
+
+proc cCos(x: float64): float64 {.importc: "cos", header: "<math.h>", cdecl.}
+proc cSin(x: float64): float64 {.importc: "sin", header: "<math.h>", cdecl.}
+proc cTan(x: float64): float64 {.importc: "tan", header: "<math.h>", cdecl.}
+proc cSqrt(x: float64): float64 {.importc: "sqrt", header: "<math.h>", cdecl.}
+proc cAcos(x: float64): float64 {.importc: "acos", header: "<math.h>", cdecl.}
+proc cCeil(x: float64): float64 {.importc: "ceil", header: "<math.h>", cdecl.}
+proc cFloor(x: float64): float64 {.importc: "floor", header: "<math.h>", cdecl.}
+
+proc cos32*(x: float32): float32 =
+  return float32(cCos(float64(x)))
+
+proc sin32*(x: float32): float32 =
+  return float32(cSin(float64(x)))
+
+proc tan32*(x: float32): float32 =
+  return float32(cTan(float64(x)))
+
+proc sqrt32*(x: float32): float32 =
+  return float32(cSqrt(float64(x)))
+
+proc acos32*(x: float32): float32 =
+  return float32(cAcos(float64(x)))
+
+proc ceil32*(x: float32): float32 =
+  return float32(cCeil(float64(x)))
+
+proc floor32*(x: float32): float32 =
+  return float32(cFloor(float64(x)))
+
+proc f32Abs*(x: float32): float32 =
+  if x < float32(0.0):
+    return float32(0.0) - x
+  return x
+
+proc f32Min*(a: float32, b: float32): float32 =
+  if a < b:
+    return a
+  return b
+
+proc f32Max*(a: float32, b: float32): float32 =
+  if a > b:
+    return a
+  return b
+
+proc f32Clamp*(x: float32, lo: float32, hi: float32): float32 =
+  if x < lo:
+    return lo
+  if x > hi:
+    return hi
+  return x
+
+proc formatIntLocal*(a: Allocator, value: int): !string {.propagate.} =
+  var digits = newSeq[byte](a, 0)
+  defer: digits.destroy()
+  var v = value
+  var neg = false
+  if v < 0:
+    neg = true
+    v = 0 - v
+  if v == 0:
+    digits.add(uint8('0'))
+  else:
+    while v > 0:
+      digits.add(uint8(int('0') + v % 10))
+      v = v / 10
+  if neg:
+    digits.add(uint8('-'))
+  var left = 0
+  var right = digits.len - 1
+  while left < right:
+    let x = digits.get(left)
+    let y = digits.get(right)
+    digits.set(left, y)
+    digits.set(right, x)
+    left = left + 1
+    right = right - 1
+  let sl = digits.asSlice()
+  return fromBytePtr(a, sl.data, sl.len)
+
+proc formatFloat32*(a: Allocator, value: float32): !string {.propagate.} =
+  var neg = false
+  var v = value
+  if v < float32(0.0):
+    neg = true
+    v = float32(0.0) - v
+  var iv = int(v)
+  var frac = v - float32(iv)
+  var scaled = int(frac * float32(10000.0) + float32(0.5))
+  if scaled >= 10000:
+    iv = iv + 1
+    scaled = 0
+  let intStr = formatIntLocal(a, iv)
+  var signed = intStr
+  if neg:
+    signed = concat(a, "-", intStr)
+    intStr.destroy()
+  if scaled == 0:
+    return signed
+  var digits: array[4, int] = [0, 0, 0, 0]
+  var rem = scaled
+  var i = 3
+  while i >= 0:
+    digits[i] = rem % 10
+    rem = rem / 10
+    i = i - 1
+  var n = 4
+  while n > 0:
+    if digits[n - 1] != 0:
+      break
+    n = n - 1
+  var fracBuf = newSeq[byte](a, 0)
+  defer: fracBuf.destroy()
+  fracBuf.add(uint8('.'))
+  i = 0
+  while i < n:
+    fracBuf.add(uint8(int('0') + digits[i]))
+    i = i + 1
+  let sl = fracBuf.asSlice()
+  let fracStr = fromBytePtr(a, sl.data, sl.len)
+  let out = concat(a, signed, fracStr)
+  signed.destroy()
+  fracStr.destroy()
+  return out
+
+type
+  SvgPoint* = object
+    x*, y*: float32
+
+  SvgVerb* = enum
+    svMoveTo
+    svLineTo
+    svQuadTo
+    svCubicTo
+    svClose
+
+  SvgPath* = object
+    verbs*: Seq[SvgVerb]
+    points*: Seq[SvgPoint]
+    alloc*: Allocator
+
+  SvgAffine* = object
+    a*, b*, c*, d*, e*, f*: float32
+
+  SvgRect* = object
+    x*, y*, w*, h*: float32
+
+proc point*(x: float32, y: float32): SvgPoint =
+  return SvgPoint(x: x, y: y)
+
+proc rect*(x: float32, y: float32, w: float32, h: float32): SvgRect =
+  return SvgRect(x: x, y: y, w: w, h: h)
+
+proc right*(r: SvgRect): float32 =
+  return r.x + r.w
+
+proc bottom*(r: SvgRect): float32 =
+  return r.y + r.h
+
+proc isEmptyRect*(r: SvgRect): bool =
+  return r.w <= float32(0.0) or r.h <= float32(0.0)
+
+proc unite*(a: SvgRect, b: SvgRect): SvgRect =
+  if isEmptyRect(a):
+    return b
+  if isEmptyRect(b):
+    return a
+  let x0 = f32Min(a.x, b.x)
+  let y0 = f32Min(a.y, b.y)
+  let x1 = f32Max(right(a), right(b))
+  let y1 = f32Max(bottom(a), bottom(b))
+  return rect(x0, y0, x1 - x0, y1 - y0)
+
+proc newSvgPath*(a: Allocator): !SvgPath {.propagate.} =
+  var v = newSeq[SvgVerb](a, 0)
+  errdefer: v.destroy()
+  let p = newSeq[SvgPoint](a, 0)
+  return SvgPath(verbs: v, points: p, alloc: a)
+
+proc destroyPath*(p: var SvgPath): void =
+  p.verbs.destroy()
+  p.points.destroy()
+
+proc copyPath*(a: Allocator, src: SvgPath): !SvgPath {.propagate.} =
+  var dst = newSvgPath(a)
+  errdefer: destroyPath(dst)
+  var i = 0
+  while i < src.verbs.len:
+    let v = src.verbs.get(i)
+    dst.verbs.add(v)
+    i = i + 1
+  i = 0
+  while i < src.points.len:
+    let pt = src.points.get(i)
+    dst.points.add(pt)
+    i = i + 1
+  return dst
+
+proc isEmptyPath*(p: SvgPath): bool =
+  return p.verbs.len == 0
+
+proc moveTo*(p: var SvgPath, x: float32, y: float32): !void {.propagate.} =
+  p.verbs.add(svMoveTo)
+  p.points.add(point(x, y))
+
+proc lineTo*(p: var SvgPath, x: float32, y: float32): !void {.propagate.} =
+  p.verbs.add(svLineTo)
+  p.points.add(point(x, y))
+
+proc quadTo*(p: var SvgPath, cx: float32, cy: float32,
+             x: float32, y: float32): !void {.propagate.} =
+  p.verbs.add(svQuadTo)
+  p.points.add(point(cx, cy))
+  p.points.add(point(x, y))
+
+proc cubicTo*(p: var SvgPath, c1x: float32, c1y: float32,
+              c2x: float32, c2y: float32,
+              x: float32, y: float32): !void {.propagate.} =
+  p.verbs.add(svCubicTo)
+  p.points.add(point(c1x, c1y))
+  p.points.add(point(c2x, c2y))
+  p.points.add(point(x, y))
+
+proc close*(p: var SvgPath): !void {.propagate.} =
+  p.verbs.add(svClose)
+
+proc addPath*(p: var SvgPath, other: SvgPath): !void {.propagate.} =
+  var i = 0
+  while i < other.verbs.len:
+    let v = other.verbs.get(i)
+    p.verbs.add(v)
+    i = i + 1
+  i = 0
+  while i < other.points.len:
+    let pt = other.points.get(i)
+    p.points.add(pt)
+    i = i + 1
+
+proc identity*(): SvgAffine =
+  return SvgAffine(a: float32(1.0), b: float32(0.0), c: float32(0.0),
+                   d: float32(1.0), e: float32(0.0), f: float32(0.0))
+
+proc mul*(m: SvgAffine, n: SvgAffine): SvgAffine =
+  return SvgAffine(
+    a: m.a * n.a + m.c * n.b,
+    b: m.b * n.a + m.d * n.b,
+    c: m.a * n.c + m.c * n.d,
+    d: m.b * n.c + m.d * n.d,
+    e: m.a * n.e + m.c * n.f + m.e,
+    f: m.b * n.e + m.d * n.f + m.f)
+
+proc applyPoint*(m: SvgAffine, p: SvgPoint): SvgPoint =
+  return SvgPoint(x: m.a * p.x + m.c * p.y + m.e,
+                  y: m.b * p.x + m.d * p.y + m.f)
+
+proc applyXY*(m: SvgAffine, x: float32, y: float32): SvgPoint =
+  return SvgPoint(x: m.a * x + m.c * y + m.e,
+                  y: m.b * x + m.d * y + m.f)
+
+proc translate*(tx: float32, ty: float32): SvgAffine =
+  return SvgAffine(a: float32(1.0), b: float32(0.0), c: float32(0.0),
+                   d: float32(1.0), e: tx, f: ty)
+
+proc scale*(sx: float32, sy: float32): SvgAffine =
+  return SvgAffine(a: sx, b: float32(0.0), c: float32(0.0),
+                   d: sy, e: float32(0.0), f: float32(0.0))
+
+proc rotate*(radians: float32): SvgAffine =
+  let cs = cos32(radians)
+  let sn = sin32(radians)
+  return SvgAffine(a: cs, b: sn, c: float32(0.0) - sn, d: cs,
+                   e: float32(0.0), f: float32(0.0))
+
+proc skewX*(radians: float32): SvgAffine =
+  return SvgAffine(a: float32(1.0), b: float32(0.0), c: tan32(radians),
+                   d: float32(1.0), e: float32(0.0), f: float32(0.0))
+
+proc skewY*(radians: float32): SvgAffine =
+  return SvgAffine(a: float32(1.0), b: tan32(radians), c: float32(0.0),
+                   d: float32(1.0), e: float32(0.0), f: float32(0.0))
+
+proc matrix*(a: float32, b: float32, c: float32,
+             d: float32, e: float32, f: float32): SvgAffine =
+  return SvgAffine(a: a, b: b, c: c, d: d, e: e, f: f)
+
+proc determinant*(m: SvgAffine): float32 =
+  return m.a * m.d - m.b * m.c
+
+proc maxScale*(m: SvgAffine): float32 =
+  let sx = sqrt32(m.a * m.a + m.b * m.b)
+  let sy = sqrt32(m.c * m.c + m.d * m.d)
+  return f32Max(sx, sy)
+
+proc isIdentityAffine*(m: SvgAffine): bool =
+  return m.a == float32(1.0) and m.b == float32(0.0) and m.c == float32(0.0) and m.d == float32(1.0) and m.e == float32(0.0) and m.f == float32(0.0)
+
+proc transformPath*(a: Allocator, p: SvgPath, m: SvgAffine): !SvgPath {.propagate.} =
+  var dst = newSvgPath(a)
+  errdefer: destroyPath(dst)
+  var i = 0
+  while i < p.verbs.len:
+    let v = p.verbs.get(i)
+    dst.verbs.add(v)
+    i = i + 1
+  i = 0
+  while i < p.points.len:
+    let pt = p.points.get(i)
+    dst.points.add(applyPoint(m, pt))
+    i = i + 1
+  return dst
+
+proc pathBounds*(p: SvgPath): SvgRect =
+  if p.points.len == 0:
+    return rect(float32(0.0), float32(0.0), float32(0.0), float32(0.0))
+  let p0 = p.points.get(0)
+  var minX = p0.x
+  var minY = p0.y
+  var maxX = p0.x
+  var maxY = p0.y
+  var i = 0
+  while i < p.points.len:
+    let pt = p.points.get(i)
+    minX = f32Min(minX, pt.x)
+    minY = f32Min(minY, pt.y)
+    maxX = f32Max(maxX, pt.x)
+    maxY = f32Max(maxY, pt.y)
+    i = i + 1
+  return rect(minX, minY, maxX - minX, maxY - minY)
+
+proc affineBounds*(m: SvgAffine, r: SvgRect): SvgRect =
+  let p0 = applyXY(m, r.x, r.y)
+  let p1 = applyXY(m, r.x + r.w, r.y)
+  let p2 = applyXY(m, r.x + r.w, r.y + r.h)
+  let p3 = applyXY(m, r.x, r.y + r.h)
+  let x0 = f32Min(f32Min(p0.x, p1.x), f32Min(p2.x, p3.x))
+  let y0 = f32Min(f32Min(p0.y, p1.y), f32Min(p2.y, p3.y))
+  let x1 = f32Max(f32Max(p0.x, p1.x), f32Max(p2.x, p3.x))
+  let y1 = f32Max(f32Max(p0.y, p1.y), f32Max(p2.y, p3.y))
+  return rect(x0, y0, x1 - x0, y1 - y0)
+
+proc describePath*(a: Allocator, p: SvgPath): !string {.propagate.} =
+  let nv = formatIntLocal(a, p.verbs.len)
+  defer: nv.destroy()
+  let np = formatIntLocal(a, p.points.len)
+  defer: np.destroy()
+  let s1 = concat(a, "SvgPath(команд ", nv)
+  defer: s1.destroy()
+  let s2 = concat(a, s1, ", точек ")
+  defer: s2.destroy()
+  let s3 = concat(a, s2, np)
+  defer: s3.destroy()
+  return concat(a, s3, ")")

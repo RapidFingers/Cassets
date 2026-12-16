@@ -1,0 +1,62 @@
+{.profile: system.}
+
+# Пиксель: четыре байта, как они лежат в памяти и в файле.
+#
+# Формат один на всю библиотеку — RGBA8 без премультиплая. В языке нет
+# значений параметров по умолчанию, поэтому rgba8 принимает все четыре
+# байта явно; для непрозрачного цвета есть rgb8.
+
+import core/mem
+import core/string
+import cassets/image/textconv as textconv
+
+type
+  Rgba8* = object
+    ## Цвет, каким он лежит в 8-битной цели.
+    r*, g*, b*, a*: uint8
+
+proc rgba8*(r: uint8, g: uint8, b: uint8, a: uint8): Rgba8 =
+  ## Цвет из четырёх байтов.
+  return Rgba8(r: r, g: g, b: b, a: a)
+
+proc rgb8*(r: uint8, g: uint8, b: uint8): Rgba8 =
+  ## Непрозрачный цвет (альфа 255).
+  return Rgba8(r: r, g: g, b: b, a: 255)
+
+proc transparent8*(): Rgba8 =
+  ## Полностью прозрачный пиксель — то, чем заполняется новая картинка.
+  return Rgba8(r: 0, g: 0, b: 0, a: 0)
+
+proc isOpaque*(c: Rgba8): bool =
+  ## Пиксель непрозрачен.
+  return c.a == 255
+
+proc eqPixel*(a: Rgba8, b: Rgba8): bool =
+  ## Пиксели равны, если совпадают все четыре байта.
+  return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a
+
+proc describeRgba*(a: Allocator, c: Rgba8): !string {.propagate.} =
+  ## Пиксель в виде rgba(...) — для сообщений и тестов.
+  let rs = textconv.formatIntConv(a, int(c.r))
+  defer: rs.destroy()
+  let gs = textconv.formatIntConv(a, int(c.g))
+  defer: gs.destroy()
+  let bs = textconv.formatIntConv(a, int(c.b))
+  defer: bs.destroy()
+  let asq = textconv.formatIntConv(a, int(c.a))
+  defer: asq.destroy()
+  let s1 = concat(a, "rgba(", rs)
+  defer: s1.destroy()
+  let s2 = concat(a, s1, ", ")
+  defer: s2.destroy()
+  let s3 = concat(a, s2, gs)
+  defer: s3.destroy()
+  let s4 = concat(a, s3, ", ")
+  defer: s4.destroy()
+  let s5 = concat(a, s4, bs)
+  defer: s5.destroy()
+  let s6 = concat(a, s5, ", ")
+  defer: s6.destroy()
+  let s7 = concat(a, s6, asq)
+  defer: s7.destroy()
+  return concat(a, s7, ")")
