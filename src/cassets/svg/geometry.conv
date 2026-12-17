@@ -13,57 +13,43 @@ import core/mem
 import core/seq
 import core/slice
 import core/string
+import core/math as cm
 
-proc cCos(x: float64): float64 {.importc: "cos", header: "<math.h>", cdecl.}
-proc cSin(x: float64): float64 {.importc: "sin", header: "<math.h>", cdecl.}
-proc cTan(x: float64): float64 {.importc: "tan", header: "<math.h>", cdecl.}
-proc cSqrt(x: float64): float64 {.importc: "sqrt", header: "<math.h>", cdecl.}
-proc cAcos(x: float64): float64 {.importc: "acos", header: "<math.h>", cdecl.}
-proc cCeil(x: float64): float64 {.importc: "ceil", header: "<math.h>", cdecl.}
-proc cFloor(x: float64): float64 {.importc: "floor", header: "<math.h>", cdecl.}
+# Скалярные обёртки — над core/math (float32 C-функции).
+# Имена cos32/sin32/… сохранены для модулей SVG.
 
 proc cos32*(x: float32): float32 =
-  return float32(cCos(float64(x)))
+  return cm.cosf(x)
 
 proc sin32*(x: float32): float32 =
-  return float32(cSin(float64(x)))
+  return cm.sinf(x)
 
 proc tan32*(x: float32): float32 =
-  return float32(cTan(float64(x)))
+  return cm.tanf(x)
 
 proc sqrt32*(x: float32): float32 =
-  return float32(cSqrt(float64(x)))
+  return cm.sqrtf(x)
 
 proc acos32*(x: float32): float32 =
-  return float32(cAcos(float64(x)))
+  return cm.acosf(x)
 
 proc ceil32*(x: float32): float32 =
-  return float32(cCeil(float64(x)))
+  return cm.ceilf(x)
 
 proc floor32*(x: float32): float32 =
-  return float32(cFloor(float64(x)))
+  return cm.floorf(x)
 
 proc f32Abs*(x: float32): float32 =
-  if x < float32(0.0):
-    return float32(0.0) - x
-  return x
+  return cm.fabsf(x)
 
 proc f32Min*(a: float32, b: float32): float32 =
-  if a < b:
-    return a
-  return b
+  return cm.minF(a, b)
 
 proc f32Max*(a: float32, b: float32): float32 =
-  if a > b:
-    return a
-  return b
+  return cm.maxF(a, b)
 
 proc f32Clamp*(x: float32, lo: float32, hi: float32): float32 =
-  if x < lo:
-    return lo
-  if x > hi:
-    return hi
-  return x
+  return cm.clampF(x, lo, hi)
 
 proc formatIntLocal*(a: Allocator, value: int): !string {.propagate.} =
   var digits = newSeq[byte](a, 0)
