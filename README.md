@@ -5,8 +5,9 @@
 
 ## Что перенесено
 
-- `src/cassets/base/` — `errors`, `binary` (`Reader`), `writer` (`ByteWriter`), `checksums`
-  (CRC-32, Adler-32), `bits` (битовые операции через арифметику), `zlib`.
+- `src/cassets/base/` — `errors`, `binary` (`Reader`), `writer` (`ByteWriter`), `bits`
+  (битовые операции через арифметику), а также совместимые обёртки `checksums`
+  (CRC-32, Adler-32) и `zlib` над `stdlib/core/zlib`.
 - `src/cassets/image/` — `pixels` (`Rgba8`), `image`, `pnm`, `bmp`, `png`, `formats`.
 - `src/cassets/font/` — `sfnt`, `cmap`, `glyf`, `metrics`, `kern`.
 - `src/cassets/svg/` — `xml` (совместимая обёртка над `core/xml` из stdlib),
@@ -15,7 +16,11 @@
 - Разборщик XML перенесён в `stdlib/core/xml`; `src/cassets/svg/xml.conv`
   оставлен обёрткой, чтобы импорты `cassets/svg/xml`, `cassets/svg` и `cassets`
   продолжали работать.
-- `src/cassets/zip.conv` — чтение/запись ZIP и безопасная распаковка.
+- `src/cassets/zip.conv` — совместимая обёртка над `stdlib/core/zip` (чтение/запись
+  ZIP и безопасная распаковка); импорты `cassets/zip` и фасад `cassets` не меняются.
+- `zlib` (вместе с CRC-32/Adler-32) и `zip` перенесены в stdlib — `core/zlib` и
+  `core/zip`; старые пути `cassets/base/zlib`, `cassets/base/checksums` и
+  `cassets/zip` оставлены обёртками.
 
 ## Адаптация API
 
@@ -37,13 +42,15 @@
    ```
    или подключайте нужный модуль напрямую:
    `import cassets/image/png as png`.
-4. **Битовые операции.** В Convulsions v0.31 нет инфиксных `and/or/xor/shl/shr`
-   для целых; они реализованы в `base/bits.conv` через полубайтовые таблицы и
-   арифметику.
-5. **ZIP/Deflate-запись.** `zlibCompress`/`deflateRaw` пишут корректный поток
-   zlib/deflate **stored-блоками** (без LZ77-сжатия). Чтение поддерживает все
-   типы блоков RFC 1951 (stored, fixed и dynamic Huffman), поэтому чужие PNG и
-   ZIP распаковываются полностью; запись валидна, но не сжимает данные.
+4. **Битовые операции.** В языке есть операторы `& | ^ ~ << >>`; `core/zlib`
+   (включая CRC-32/Adler-32) и `core/zip` используют их. `base/bits.conv`
+   остаётся для `bmp`, `png`, шрифтов и старых проб Cassets.
+5. **ZIP/Deflate-запись.** `core/zlib` (`zlibCompress`/`deflateRaw`) пишут корректный
+   поток zlib/deflate **stored-блоками** (без LZ77-сжатия). Чтение поддерживает
+   все типы блоков RFC 1951 (stored, fixed и dynamic Huffman), поэтому чужие PNG и
+   ZIP распаковываются полностью; запись валидна, но не сжимает данные, и
+   `encodeZip` кладёт записи методом store. `zip` живёт в `core/zip`; старый
+   `cassets/zip.conv` — обёртка.
 6. **Без tuple и `for` по диапазонам.** Возвраты из нескольких значений
    заменены объектами/out-параметрами, циклы — `while`.
 

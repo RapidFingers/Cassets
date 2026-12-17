@@ -1,38 +1,7 @@
 {.profile: system.}
 
-# Контрольные суммы: CRC-32 и Adler-32.
+# Совместимая обёртка: CRC-32 и Adler-32 перенесены в stdlib/core/zlib.
+# Старый путь cassets/base/checksums сохранён для существующих импортов Cassets.
 
-import core/slice
-import cassets/base/bits
-
-proc crc32Update*(state: uint32, data: Slice[byte]): uint32 =
-  let poly: uint32 = 0xEDB88320
-  var crc: uint32 = bxor32(state, uint32(4294967295))
-  for b in data:
-    crc = bxor32(crc, uint32(b))
-    var k = 0
-    while k < 8:
-      if (crc % uint32(2)) != uint32(0):
-        crc = bxor32(shr32(crc, 1), poly)
-      else:
-        crc = shr32(crc, 1)
-      k = k + 1
-  return bxor32(crc, uint32(4294967295))
-
-proc crc32*(data: Slice[byte]): uint32 =
-  return crc32Update(uint32(0), data)
-
-proc crc32String*(s: string): uint32 =
-  return crc32Update(uint32(0), s.bytes())
-
-proc adler32*(data: Slice[byte]): uint32 =
-  let modulus: uint32 = 65521
-  var a: uint32 = 1
-  var b: uint32 = 0
-  for value in data:
-    a = (a + uint32(value)) % modulus
-    b = (b + a) % modulus
-  return bor32(shl32(b, 16), a)
-
-proc adler32String*(s: string): uint32 =
-  return adler32(s.bytes())
+import core/zlib
+export from core/zlib
