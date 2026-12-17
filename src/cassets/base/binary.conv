@@ -1,13 +1,15 @@
 {.profile: system.}
 
 # Чтение байтов с проверкой границ.
+# Адаптер над core/io.ByteReader: курсор, смещения и коды ошибок сохранены,
+# подпись поля what остаётся параметром совместимости и в текст ошибки не идёт.
 
 import core/mem
 import core/string
 import core/slice
 import core/seq
 import core/fmt
-import cassets/base/bits
+import core/io
 
 type
   Reader* = object
@@ -39,10 +41,39 @@ proc skip*(r: var Reader, count: int, what: string): !void {.propagate.} =
   require(r, r.pos, count, what)
   r.pos = r.pos + count
 
+proc readU8Data(data: string, offset: int): !uint8 {.propagate.} =
+  var br = newByteReader(data.bytes())
+  readerSeek(br, offset)
+  return readU8(br)
+
+proc readU16BeData(data: string, offset: int): !uint16 {.propagate.} =
+  var br = newByteReader(data.bytes())
+  readerSeek(br, offset)
+  return readU16Be(br)
+
+proc readU32BeData(data: string, offset: int): !uint32 {.propagate.} =
+  var br = newByteReader(data.bytes())
+  readerSeek(br, offset)
+  return readU32Be(br)
+
+proc readU64BeData(data: string, offset: int): !uint64 {.propagate.} =
+  var br = newByteReader(data.bytes())
+  readerSeek(br, offset)
+  return readU64Be(br)
+
+proc readU16LeData(data: string, offset: int): !uint16 {.propagate.} =
+  var br = newByteReader(data.bytes())
+  readerSeek(br, offset)
+  return readU16Le(br)
+
+proc readU32LeData(data: string, offset: int): !uint32 {.propagate.} =
+  var br = newByteReader(data.bytes())
+  readerSeek(br, offset)
+  return readU32Le(br)
+
 proc u8*(r: var Reader, what: string): !uint8 {.propagate.} =
   require(r, r.pos, 1, what)
-  let b = r.data.bytes()
-  let v = b.at(r.pos)
+  let v = readU8Data(r.data, r.pos)
   r.pos = r.pos + 1
   return v
 
@@ -52,11 +83,9 @@ proc i8*(r: var Reader, what: string): !int8 {.propagate.} =
 
 proc u16*(r: var Reader, what: string): !uint16 {.propagate.} =
   require(r, r.pos, 2, what)
-  let b = r.data.bytes()
-  let hi = uint16(b.at(r.pos))
-  let lo = uint16(b.at(r.pos + 1))
+  let v = readU16BeData(r.data, r.pos)
   r.pos = r.pos + 2
-  return bor16(shl16(hi, 8), lo)
+  return v
 
 proc i16*(r: var Reader, what: string): !int16 {.propagate.} =
   let v = u16(r, what)
@@ -64,27 +93,23 @@ proc i16*(r: var Reader, what: string): !int16 {.propagate.} =
 
 proc u32*(r: var Reader, what: string): !uint32 {.propagate.} =
   require(r, r.pos, 4, what)
-  let b = r.data.bytes()
-  let b0 = shl32(uint32(b.at(r.pos)), 24)
-  let b1 = shl32(uint32(b.at(r.pos + 1)), 16)
-  let b2 = shl32(uint32(b.at(r.pos + 2)), 8)
-  let b3 = uint32(b.at(r.pos + 3))
+  let v = readU32BeData(r.data, r.pos)
   r.pos = r.pos + 4
-  return bor32(bor32(b0, b1), bor32(b2, b3))
+  return v
 
 proc i32*(r: var Reader, what: string): !int32 {.propagate.} =
   let v = u32(r, what)
   return cast[int32](v)
 
 proc u64*(r: var Reader, what: string): !uint64 {.propagate.} =
-  let hi = uint64(u32(r, what))
-  let lo = uint64(u32(r, what))
-  return hi * uint64(4294967296) + lo
+  require(r, r.pos, 8, what)
+  let v = readU64BeData(r.data, r.pos)
+  r.pos = r.pos + 8
+  return v
 
 proc u8At*(r: Reader, offset: int, what: string): !uint8 {.propagate.} =
   require(r, offset, 1, what)
-  let b = r.data.bytes()
-  return b.at(offset)
+  return readU8Data(r.data, offset)
 
 proc i8At*(r: Reader, offset: int, what: string): !int8 {.propagate.} =
   let v = u8At(r, offset, what)
@@ -92,10 +117,7 @@ proc i8At*(r: Reader, offset: int, what: string): !int8 {.propagate.} =
 
 proc u16At*(r: Reader, offset: int, what: string): !uint16 {.propagate.} =
   require(r, offset, 2, what)
-  let b = r.data.bytes()
-  let hi = uint16(b.at(offset))
-  let lo = uint16(b.at(offset + 1))
-  return bor16(shl16(hi, 8), lo)
+  return readU16BeData(r.data, offset)
 
 proc i16At*(r: Reader, offset: int, what: string): !int16 {.propagate.} =
   let v = u16At(r, offset, what)
@@ -103,12 +125,7 @@ proc i16At*(r: Reader, offset: int, what: string): !int16 {.propagate.} =
 
 proc u32At*(r: Reader, offset: int, what: string): !uint32 {.propagate.} =
   require(r, offset, 4, what)
-  let b = r.data.bytes()
-  let b0 = shl32(uint32(b.at(offset)), 24)
-  let b1 = shl32(uint32(b.at(offset + 1)), 16)
-  let b2 = shl32(uint32(b.at(offset + 2)), 8)
-  let b3 = uint32(b.at(offset + 3))
-  return bor32(bor32(b0, b1), bor32(b2, b3))
+  return readU32BeData(r.data, offset)
 
 proc i32At*(r: Reader, offset: int, what: string): !int32 {.propagate.} =
   let v = u32At(r, offset, what)
@@ -116,10 +133,7 @@ proc i32At*(r: Reader, offset: int, what: string): !int32 {.propagate.} =
 
 proc u16leAt*(r: Reader, offset: int, what: string): !uint16 {.propagate.} =
   require(r, offset, 2, what)
-  let b = r.data.bytes()
-  let lo = uint16(b.at(offset))
-  let hi = uint16(b.at(offset + 1))
-  return bor16(lo, shl16(hi, 8))
+  return readU16LeData(r.data, offset)
 
 proc i16leAt*(r: Reader, offset: int, what: string): !int16 {.propagate.} =
   let v = u16leAt(r, offset, what)
@@ -127,12 +141,7 @@ proc i16leAt*(r: Reader, offset: int, what: string): !int16 {.propagate.} =
 
 proc u32leAt*(r: Reader, offset: int, what: string): !uint32 {.propagate.} =
   require(r, offset, 4, what)
-  let b = r.data.bytes()
-  let b0 = uint32(b.at(offset))
-  let b1 = shl32(uint32(b.at(offset + 1)), 8)
-  let b2 = shl32(uint32(b.at(offset + 2)), 16)
-  let b3 = shl32(uint32(b.at(offset + 3)), 24)
-  return bor32(bor32(b0, b1), bor32(b2, b3))
+  return readU32LeData(r.data, offset)
 
 proc i32leAt*(r: Reader, offset: int, what: string): !int32 {.propagate.} =
   let v = u32leAt(r, offset, what)

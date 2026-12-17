@@ -1,79 +1,69 @@
 {.profile: system.}
 
-# Запись байтов: одна точка сбора бинарного вывода.
+# Запись байтов: адаптер над core/io.ByteWriter.
 
 import core/mem
 import core/string
 import core/slice
 import core/seq
-import cassets/base/bits
+import core/io as cio
 
 type
   ByteWriter* = object
-    data*: Seq[uint8]
-    alloc*: Allocator
+    inner: cio.ByteWriter
 
 proc writerDestroy(w: var ByteWriter): void {.destructor.} =
-  w.data.destroy()
+  w.inner.destroy()
 
 proc writerReserve(w: var ByteWriter, n: int): !void {.propagate.} =
-  reserve(w.data, n)
+  cio.writerReserve(w.inner, n)
 
 proc initByteWriter*(a: Allocator, capacity: int): !ByteWriter {.propagate.} =
-  var w = ByteWriter(data: newSeq[uint8](a, 0), alloc: a)
-  let cap = capacity
-  if cap > 16:
-    writerReserve(w, cap)
-  return w
+  let inner = cio.newByteWriter(a, capacity)
+  return ByteWriter(inner: inner)
+
+proc writerAsSlice*(w: ByteWriter): Slice[byte] =
+  return cio.writerAsSlice(w.inner)
 
 proc writerLen*(w: ByteWriter): int =
-  return w.data.len
+  return cio.writerLen(w.inner)
 
 proc writerToString*(a: Allocator, w: ByteWriter): !string {.propagate.} =
-  let sl = w.data.asSlice()
+  let sl = cio.writerAsSlice(w.inner)
   return fromBytePtr(a, sl.data, sl.len)
 
 proc writerAddByte(w: var ByteWriter, value: uint8): !void {.propagate.} =
-  add(w.data, value)
+  cio.writeU8(w.inner, value)
 
 proc addBytes*(w: var ByteWriter, data: Slice[byte]): !void {.propagate.} =
-  var i = 0
-  while i < data.len:
-    writerAddByte(w, data.at(i))
-    i = i + 1
+  cio.writeBytes(w.inner, data)
 
 proc addString*(w: var ByteWriter, s: string): !void {.propagate.} =
-  addBytes(w, s.bytes())
+  cio.writeBytes(w.inner, s.bytes())
 
 proc addU8*(w: var ByteWriter, value: uint8): !void {.propagate.} =
-  writerAddByte(w, value)
+  cio.writeU8(w.inner, value)
 
 proc addU16le*(w: var ByteWriter, value: uint16): !void {.propagate.} =
-  writerAddByte(w, uint8(value % uint16(256)))
-  writerAddByte(w, uint8((value / uint16(256)) % uint16(256)))
+  cio.writeU16Le(w.inner, value)
 
 proc addU32le*(w: var ByteWriter, value: uint32): !void {.propagate.} =
-  writerAddByte(w, uint8(value % uint32(256)))
-  writerAddByte(w, uint8((value / uint32(256)) % uint32(256)))
-  writerAddByte(w, uint8((value / uint32(65536)) % uint32(256)))
-  writerAddByte(w, uint8((value / uint32(16777216)) % uint32(256)))
+  cio.writeU32Le(w.inner, value)
 
 proc addU16be*(w: var ByteWriter, value: uint16): !void {.propagate.} =
-  writerAddByte(w, uint8((value / uint16(256)) % uint16(256)))
-  writerAddByte(w, uint8(value % uint16(256)))
+  cio.writeU16Be(w.inner, value)
 
 proc addU32be*(w: var ByteWriter, value: uint32): !void {.propagate.} =
-  writerAddByte(w, uint8((value / uint32(16777216)) % uint32(256)))
-  writerAddByte(w, uint8((value / uint32(65536)) % uint32(256)))
-  writerAddByte(w, uint8((value / uint32(256)) % uint32(256)))
-  writerAddByte(w, uint8(value % uint32(256)))
+  cio.writeU32Be(w.inner, value)
 
 proc u8At*(w: ByteWriter, offset: int): uint8 =
-  return w.data.get(offset)
+  let sl = cio.writerAsSlice(w.inner)
+  assert(offset >= 0 and offset < sl.len)
+  return ptrAt[byte](cast[pointer](sl.data), offset)
 
 proc u32LeAt*(w: ByteWriter, offset: int): uint32 =
-  let b0 = uint32(w.data.get(offset))
-  let b1 = shl32(uint32(w.data.get(offset + 1)), 8)
-  let b2 = shl32(uint32(w.data.get(offset + 2)), 16)
-  let b3 = shl32(uint32(w.data.get(offset + 3)), 24)
-  return bor32(bor32(b0, b1), bor32(b2, b3))
+  let b0 = uint32(u8At(w, offset))
+  let b1 = uint32(u8At(w, offset + 1))
+  let b2 = uint32(u8At(w, offset + 2))
+  let b3 = uint32(u8At(w, offset + 3))
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)

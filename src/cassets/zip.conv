@@ -318,7 +318,7 @@ proc encodeZip*(a: Allocator, entries: Slice[ZipEntry]): !string {.propagate.} =
 
   let centralOffset = writer.writerLen(body)
   let centralSize = writer.writerLen(central)
-  let centralSl = central.data.asSlice()
+  let centralSl = writer.writerAsSlice(central)
   writer.addBytes(body, centralSl)
   writer.addU32le(body, EndSignature)
   writer.addU16le(body, uint16(0))
