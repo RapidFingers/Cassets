@@ -9,8 +9,12 @@
   (CRC-32, Adler-32), `bits` (битовые операции через арифметику), `zlib`.
 - `src/cassets/image/` — `pixels` (`Rgba8`), `image`, `pnm`, `bmp`, `png`, `formats`.
 - `src/cassets/font/` — `sfnt`, `cmap`, `glyf`, `metrics`, `kern`.
-- `src/cassets/svg/` — `xml`, `geometry`, `color`, `transform`, `pathdata`, `document`,
+- `src/cassets/svg/` — `xml` (совместимая обёртка над `core/xml` из stdlib),
+  `geometry`, `color`, `transform`, `pathdata`, `document`,
   `svg` (фасад с `readSvgFile`/`isSvgData`).
+- Разборщик XML перенесён в `stdlib/core/xml`; `src/cassets/svg/xml.conv`
+  оставлен обёрткой, чтобы импорты `cassets/svg/xml`, `cassets/svg` и `cassets`
+  продолжали работать.
 - `src/cassets/zip.conv` — чтение/запись ZIP и безопасная распаковка.
 
 ## Адаптация API
@@ -67,13 +71,13 @@ Cassets/
 Пример запуска проверки из каталога `Graphics/Cassets`:
 
 ```console
-..\..\Langs\Convulsions\bin\cvn.exe check tests/base_probe.conv `
-  --path=src --path=..\..\Langs\Convulsions\stdlib --lint --diagnostics=json
+..\..\Lang\Convulsions\bin\cvn.exe check tests/base_probe.conv `
+  --path=src --path=..\..\Lang\Convulsions\stdlib --lint --diagnostics=json
 ```
 
 Перед сборкой приложения с Cassets передайте корень `src` и путь к stdlib:
 
 ```console
-..\..\Langs\Convulsions\bin\cvn.exe build app.conv `
-  --path=src --path=..\..\Langs\Convulsions\stdlib
+..\..\Lang\Convulsions\bin\cvn.exe build app.conv `
+  --path=src --path=..\..\Lang\Convulsions\stdlib
 ```
